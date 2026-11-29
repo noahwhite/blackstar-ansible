@@ -47,6 +47,13 @@
     state: present
   loop: "{{ qa_agent_npm_packages }}"
 
+# Codex is retired (owner directive 2026-11-29): remove it from a host provisioned before then.
+- name: Remove the retired Codex CLI
+  community.general.npm:
+    name: "@openai/codex"
+    global: true
+    state: absent
+
 # --- Playwright + browser ---------------------------------------------------
 - name: Ensure the QA working directory exists
   ansible.builtin.file:
@@ -210,7 +217,6 @@
       set -o pipefail;
       { echo "node:      $(node --version)";
         echo "claude:    $(claude --version 2>/dev/null | head -1)";
-        echo "codex:     $(codex --version 2>/dev/null | head -1)";
         echo "opencode:  $(opencode --version 2>/dev/null | head -1)";
         echo "playwright:$(cd {{ qa_workdir }} && npx --yes playwright --version 2>/dev/null)";
         echo "infisical: $(infisical --version 2>/dev/null | head -1)";

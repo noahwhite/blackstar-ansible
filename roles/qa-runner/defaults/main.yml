@@ -17,7 +17,6 @@ qa_node_major: 22
 # Agent CLIs the verification harness drives (installed globally via npm).
 qa_agent_npm_packages:
   - "@anthropic-ai/claude-code"
-  - "@openai/codex"
   - "opencode-ai"
 
 # Playwright working directory + browser. Chromium (headless shell) is enough
