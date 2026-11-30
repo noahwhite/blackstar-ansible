@@ -5,6 +5,8 @@
 # Invoked by qa through sudo (/etc/sudoers.d/officina-qa). As root it reads the
 # bootstrap credential, fetches /qa and exports only the listed keys, then drops
 # to qa (no new privileges) and executes the probe in the caller's directory.
+# Root never changes into the caller's directory: the change happens after the
+# drop, as qa, so a path qa swaps for a symlink gains it nothing.
 # The probe inherits no INFISICAL_TOKEN and no QA_INFISICAL_* variable.
 QA_LIB=/usr/local/lib/officina-qa/qa-lib.sh
 # shellcheck source=qa-lib.sh
@@ -28,6 +30,5 @@ QA_JSON="" value=""
 export HOME="$QA_HOME" USER="$QA_USER" LOGNAME="$QA_USER" SHELL=/bin/bash \
   PATH=/usr/local/bin:/usr/bin:/bin PLAYWRIGHT_BROWSERS_PATH="$QA_PLAYWRIGHT_BROWSERS_PATH"
 umask 022
-cd -- "$caller_dir" || qa_die "cannot return to the caller's directory"
 exec "$QA_SETPRIV" --reuid="$QA_USER" --regid="$QA_USER" --init-groups --no-new-privs \
-  --inh-caps=-all --bounding-set=-all -- "$@"
+  --inh-caps=-all --bounding-set=-all -- /usr/bin/env --chdir="$caller_dir" -- "$@"

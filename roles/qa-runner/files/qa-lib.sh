@@ -32,7 +32,8 @@ qa_clean_env() {
   for v in $(compgen -e); do
     unset "$v"
   done
-  export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8
+  # /usr/local/bin holds role-installed tools (linear); every PATH directory is root-owned.
+  export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8
   umask 077
   cd / || qa_die "cannot change to /"
 }
@@ -80,7 +81,11 @@ qa_fetch() {
     --env="$QA_ENVIRONMENT" --path="$QA_FOLDER" --domain="$QA_DOMAIN" --silent --output json 2>/dev/null) \
     || qa_die "reading the QA secrets failed"
   QA_TOKEN=""
-  printf '%s' "$QA_JSON" | "$QA_JQ" -e 'type == "array"' >/dev/null 2>&1 || qa_die "unexpected Infisical response"
+  # Validate the whole response once, so no later reader can stop partway or read a null as a value.
+  printf '%s' "$QA_JSON" | "$QA_JQ" -e 'type == "array" and all(.[]; type == "object"
+      and (.secretKey | type) == "string" and (.secretValue | type) == "string"
+      and (.secretKey | contains("\u0000") | not) and (.secretValue | contains("\u0000") | not))' \
+    >/dev/null 2>&1 || qa_die "unexpected Infisical response"
 }
 
 # Print the /qa key names, sorted, one per line.

@@ -106,6 +106,7 @@ case "$1" in
     printf '%s\\n' '{ACCESS_TOKEN}' ;;
   secrets)
     [ "$INFISICAL_TOKEN" = '{ACCESS_TOKEN}' ] || exit 3
+    [ -e {self.tmp}/during-fetch.sh ] && bash {self.tmp}/during-fetch.sh
     cat {self.secrets_json} ;;
   *) exit 4 ;;
 esac
@@ -115,7 +116,13 @@ esac
             "setpriv",
             f"""#!/bin/bash
 printf '%s\\x1f' setpriv "$@" >> {self.log}; printf '\\n' >> {self.log}
-while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+pwd -P > {self.tmp}/setpriv-cwd
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
+  case "$1" in
+    --reuid=*|--regid=*|--init-groups|--no-new-privs|--inh-caps=*|--bounding-set=*) shift ;;
+    *) echo "setpriv: unrecognized option '$1'" >&2; exit 1 ;;
+  esac
+done
 shift
 exec "$@"
 """,
@@ -239,9 +246,15 @@ class QaRun(WrapperCase):
         setpriv = [c for c in self.h.calls() if c[0] == "setpriv"]
         self.assertEqual(len(setpriv), 1)
         args = setpriv[0][1:]
-        for flag in ("--reuid=qa", "--regid=qa", "--init-groups", "--no-new-privs"):
-            self.assertIn(flag, args)
-        self.assertEqual(args[args.index("--") + 1], str(self.h.probe))
+        sep = args.index("--")
+        self.assertEqual(
+            args[:sep],
+            ["--reuid=qa", "--regid=qa", "--init-groups", "--no-new-privs", "--inh-caps=-all", "--bounding-set=-all"],
+        )
+        # The directory change happens after the drop, as qa, so the kernel checks qa's permissions.
+        self.assertEqual(args[sep + 1:sep + 4], ["/usr/bin/env", f"--chdir={self.h.tmp}", "--"])
+        self.assertEqual(args[sep + 4], str(self.h.probe))
+        self.assertEqual((self.h.tmp / "setpriv-cwd").read_text().strip(), "/")
 
     def test_infisical_credentials_are_dropped(self):
         res, seen = self.run_probe()
@@ -285,6 +298,47 @@ class QaRun(WrapperCase):
         self.assertIsNone(seen)
         self.assertEqual([c for c in self.h.calls() if c[0] == "setpriv"], [])
         self.assert_no_secret_leak(res.stdout, res.stderr)
+
+    def test_root_never_follows_a_directory_swapped_during_the_fetch(self):
+        work = self.h.tmp / "work"
+        work.mkdir()
+        target = self.h.tmp / "root-only"
+        target.mkdir()
+        (self.h.tmp / "during-fetch.sh").write_text(f"rmdir {work} && ln -s {target} {work}\n")
+        out = self.h.tmp / "probe.json"
+        res = self.h.run("qa-run", str(self.h.probe), str(out), cwd=work)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((self.h.tmp / "setpriv-cwd").read_text().strip(), "/")
+        args = [c for c in self.h.calls() if c[0] == "setpriv"][0]
+        self.assertIn(f"--chdir={work}", args)
+
+    def test_only_unlisted_keys_is_refused(self):
+        self.h.secrets_json.write_text(json.dumps([{"secretKey": "QA_NOT_LISTED_SECRET", "secretValue": "x" * 12}]))
+        res, seen = self.run_probe()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("no listed QA key was found", res.stderr)
+        self.assertIsNone(seen)
+        self.assertEqual([c for c in self.h.calls() if c[0] == "setpriv"], [])
+
+    def test_malformed_responses_fail_closed(self):
+        payloads = {
+            "non-object element": [{"secretKey": "QA_GH_TOKEN", "secretValue": "ok-token-1234"}, "not-an-object",
+                                   {"secretKey": "QA_LINEAR_API_KEY", "secretValue": "dropped-token-1234"}],
+            "embedded NUL": [{"secretKey": "QA_GH_TOKEN", "secretValue": "trunc\u0000QA_LINEAR_API_KEY\u0000spoofed"}],
+            "null value": [{"secretKey": "QA_GH_TOKEN", "secretValue": None}],
+            "missing value": [{"secretKey": "QA_LINEAR_API_KEY"}],
+            "non-string key": [{"secretKey": 7, "secretValue": "v-1234567890"}],
+        }
+        out = self.h.tmp / "probe.json"
+        for label, payload in payloads.items():
+            self.h.secrets_json.write_text(json.dumps(payload))
+            for wrapper, args in (("qa-run", (str(self.h.probe), str(out))), ("qa-names", ()), ("qa-digest", ("QA_GH_TOKEN",))):
+                with self.subTest(payload=label, wrapper=wrapper):
+                    res = self.h.run(wrapper, *args)
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn("unexpected Infisical response", res.stderr)
+                    self.assertEqual(res.stdout, "")
+                    self.assertFalse(out.exists())
 
     def test_no_probe_is_refused(self):
         res = self.h.run("qa-run")
@@ -358,6 +412,8 @@ class QaCanary(WrapperCase):
         self.assertNotIn("INFISICAL_TOKEN", env)
         self.assertEqual(env["HOME"], "/root")
         self.assertEqual(env.get("PWD", "/"), "/")
+        # The role installs linear to /usr/local/bin, and the canary's Linear lane calls it by name.
+        self.assertEqual(env["PATH"].split(":"), ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"])
 
     def test_refuses_arguments(self):
         res = self.h.run("qa-canary", "x")
