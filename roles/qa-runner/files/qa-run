@@ -1,0 +1,21 @@
+#!/bin/bash -p
+# qa-run <probe> [args] (OFF-1698): run a QA probe as the unprivileged qa account
+# with the documented /qa read-only keys as its only secrets.
+#
+# Invoked by qa through sudo (/etc/sudoers.d/officina-qa). As root it reads the
+# bootstrap credential, fetches /qa and exports only the listed keys, then drops
+# to qa (no new privileges) and executes the probe in the caller's directory.
+# Root never changes into the caller's directory: the change happens after the
+# drop, as qa, so a path qa swaps for a symlink gains it nothing.
+# The probe inherits no INFISICAL_TOKEN and no QA_INFISICAL_* variable.
+QA_LIB=/usr/local/lib/officina-qa/qa-lib.sh
+# shellcheck source=qa-lib.sh
+. "$QA_LIB" || exit 1
+
+caller_dir=$(pwd -P) || qa_die "cannot resolve the current directory"
+qa_clean_env
+[ "$#" -ge 1 ] && [ -n "$1" ] || qa_die "usage: qa-run <probe> [args]"
+
+qa_fetch
+qa_export_listed
+qa_exec_as_qa "$caller_dir" "$@"

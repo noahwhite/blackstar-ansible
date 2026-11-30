@@ -4,6 +4,21 @@
 # box reports no changes.
 # =============================================================================
 
+# The QA wrapper library (qa-lib.sh) and the qa sudoers file are static files
+# that carry these values literally (OFF-1698). Fail before changing anything
+# rather than converge a box whose wrappers point elsewhere.
+- name: Refuse overrides the static QA wrapper files cannot follow
+  ansible.builtin.assert:
+    that:
+      - qa_user == 'qa'
+      - qa_workdir == '/opt/qa'
+      - qa_playwright_cache == '/opt/ms-playwright'
+    fail_msg: >-
+      qa_user, qa_workdir and qa_playwright_cache are fixed at qa, /opt/qa and
+      /opt/ms-playwright: roles/qa-runner/files/qa-lib.sh and
+      sudoers-officina-qa carry them literally, so change those files with them.
+    quiet: true
+
 - name: Install base apt prerequisites
   ansible.builtin.apt:
     name:
@@ -59,6 +74,8 @@
   ansible.builtin.file:
     path: "{{ qa_workdir }}"
     state: directory
+    owner: root
+    group: root
     mode: "0755"
 
 - name: Initialise a package.json for the Playwright install
@@ -78,6 +95,21 @@
     cmd: "npx --yes playwright install --with-deps {{ qa_playwright_browser }}"
     chdir: "{{ qa_workdir }}"
     creates: "{{ qa_playwright_cache }}"
+  environment:
+    PLAYWRIGHT_BROWSERS_PATH: "{{ qa_playwright_cache }}"
+
+# Recursive with symbolic X, so a browser unpacked under a tight root umask is
+# still traversable and executable by qa, and nothing in it is writable by qa.
+# follow: false, so a symlink in the cache never re-modes its target.
+- name: Make the Playwright browser cache readable by qa
+  ansible.builtin.file:
+    path: "{{ qa_playwright_cache }}"
+    state: directory
+    recurse: true
+    follow: false
+    owner: root
+    group: root
+    mode: "u=rwX,go=rX"
 
 # --- Infisical CLI ----------------------------------------------------------
 # The box pulls QA credentials from self-hosted Infisical over the tailnet
@@ -171,35 +203,43 @@
     qa_linear_check.rc != 0
     or qa_linear_version not in (qa_linear_check.stdout | default(''))
   block:
-    - name: Download the linear-cli release tarball
-      ansible.builtin.get_url:
-        url: "https://github.com/schpet/linear-cli/releases/download/v{{ qa_linear_version }}/linear-x86_64-unknown-linux-gnu.tar.xz"
-        dest: "/tmp/linear-cli-{{ qa_linear_version }}.tar.xz"
-        checksum: "sha256:{{ qa_linear_sha256 }}"
-        mode: "0644"
+    # Stage in a fresh root-only (0700) directory, never a fixed /tmp path: qa
+    # could otherwise pre-create the extract directory and swap the binary that
+    # root installs and qa-canary later runs.
+    - name: Create a root-only staging directory for linear-cli
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: linear-cli.
+      register: qa_linear_stage
 
-    - name: Extract the linear-cli tarball
-      ansible.builtin.unarchive:
-        src: "/tmp/linear-cli-{{ qa_linear_version }}.tar.xz"
-        dest: /tmp
-        remote_src: true
+    - name: Install linear-cli from the staging directory
+      block:
+        - name: Download the linear-cli release tarball
+          ansible.builtin.get_url:
+            url: "https://github.com/schpet/linear-cli/releases/download/v{{ qa_linear_version }}/linear-x86_64-unknown-linux-gnu.tar.xz"
+            dest: "{{ qa_linear_stage.path }}/linear-cli.tar.xz"
+            checksum: "sha256:{{ qa_linear_sha256 }}"
+            mode: "0600"
 
-    - name: Install the linear binary to /usr/local/bin
-      ansible.builtin.copy:
-        src: /tmp/linear-x86_64-unknown-linux-gnu/linear
-        dest: /usr/local/bin/linear
-        remote_src: true
-        mode: "0755"
-        owner: root
-        group: root
+        - name: Extract the linear-cli tarball
+          ansible.builtin.unarchive:
+            src: "{{ qa_linear_stage.path }}/linear-cli.tar.xz"
+            dest: "{{ qa_linear_stage.path }}"
+            remote_src: true
 
-    - name: Clean up the linear-cli download
-      ansible.builtin.file:
-        path: "{{ item }}"
-        state: absent
-      loop:
-        - "/tmp/linear-cli-{{ qa_linear_version }}.tar.xz"
-        - /tmp/linear-x86_64-unknown-linux-gnu
+        - name: Install the linear binary to /usr/local/bin
+          ansible.builtin.copy:
+            src: "{{ qa_linear_stage.path }}/linear-x86_64-unknown-linux-gnu/linear"
+            dest: /usr/local/bin/linear
+            remote_src: true
+            mode: "0755"
+            owner: root
+            group: root
+      always:
+        - name: Remove the linear-cli staging directory
+          ansible.builtin.file:
+            path: "{{ qa_linear_stage.path }}"
+            state: absent
 
 # --- QA canary --------------------------------------------------------------
 # The reproducible smoke test: one read-only probe per lane (portal, console,
@@ -209,7 +249,80 @@
   ansible.builtin.copy:
     src: qa-canary.sh
     dest: "{{ qa_workdir }}/canary.sh"
+    owner: root
+    group: root
     mode: "0755"
+
+# --- Unprivileged qa probe account (OFF-1698) -------------------------------
+# QA probes run as qa, which reaches root only through four root-owned
+# read-only wrappers: qa-run <probe> [args] (the probe runs as qa with the
+# documented /qa read-only keys as its only secrets), qa-canary, qa-names (key
+# names only) and qa-digest (SHA-256 digests only). Nothing a wrapper executes
+# or sources is writable by qa. qa has a normal shell and is in no sudo or
+# docker group.
+- name: Create the unprivileged qa probe account
+  ansible.builtin.user:
+    name: "{{ qa_user }}"
+    shell: /bin/bash
+    create_home: true
+    groups: ""
+    append: false
+
+- name: Create the qa probe working directory
+  ansible.builtin.file:
+    path: "{{ qa_probe_workdir }}"
+    state: directory
+    owner: "{{ qa_user }}"
+    group: "{{ qa_user }}"
+    mode: "0750"
+
+# The bootstrap credential (infisical.env) is delivered out of band; the role
+# enforces only the directory's owner and mode, never its contents.
+- name: Restrict the QA credential directory to root
+  ansible.builtin.file:
+    path: /etc/officina-qa
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Create the QA wrapper library directory
+  ansible.builtin.file:
+    path: /usr/local/lib/officina-qa
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the QA wrapper library
+  ansible.builtin.copy:
+    src: qa-lib.sh
+    dest: /usr/local/lib/officina-qa/qa-lib.sh
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install the QA read-only wrappers
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/usr/local/sbin/{{ item }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - qa-run
+    - qa-canary
+    - qa-names
+    - qa-digest
+
+- name: Install the qa sudoers entries
+  ansible.builtin.copy:
+    src: sudoers-officina-qa
+    dest: /etc/sudoers.d/officina-qa
+    owner: root
+    group: root
+    mode: "0440"
+    validate: visudo -cf %s
 
 - name: Record the provisioned tool versions
   ansible.builtin.shell:

@@ -1,0 +1,19 @@
+#!/bin/bash -p
+# qa-canary (OFF-1698): run the QA canary (/opt/qa/canary.sh) for the qa account.
+#
+# Invoked by qa through sudo (/etc/sudoers.d/officina-qa), no arguments. As
+# root it reads the bootstrap credential and fetches /qa, exactly as qa-run
+# does, then drops to qa and runs the canary with the listed read-only keys in
+# its environment (QA_CANARY_SECRETS_FROM_ENV=1): the canary's network probes
+# never run as root and never hold an Infisical token. It prints status codes
+# per lane, never a value.
+QA_LIB=/usr/local/lib/officina-qa/qa-lib.sh
+# shellcheck source=qa-lib.sh
+. "$QA_LIB" || exit 1
+
+qa_clean_env
+[ "$#" -eq 0 ] || qa_die "usage: qa-canary"
+qa_fetch
+qa_export_listed
+export QA_CANARY_SECRETS_FROM_ENV=1
+qa_exec_as_qa / /bin/bash "$QA_CANARY"
