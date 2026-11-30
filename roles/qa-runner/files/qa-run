@@ -1,0 +1,33 @@
+#!/bin/bash -p
+# qa-run <probe> [args] (OFF-1698): run a QA probe as the unprivileged qa account
+# with the documented /qa read-only keys as its only secrets.
+#
+# Invoked by qa through sudo (/etc/sudoers.d/officina-qa). As root it reads the
+# bootstrap credential, fetches /qa and exports only the listed keys, then drops
+# to qa (no new privileges) and executes the probe in the caller's directory.
+# The probe inherits no INFISICAL_TOKEN and no QA_INFISICAL_* variable.
+QA_LIB=/usr/local/lib/officina-qa/qa-lib.sh
+# shellcheck source=qa-lib.sh
+. "$QA_LIB" || exit 1
+
+caller_dir=$(pwd -P) || qa_die "cannot resolve the current directory"
+qa_clean_env
+[ "$#" -ge 1 ] && [ -n "$1" ] || qa_die "usage: qa-run <probe> [args]"
+
+qa_fetch
+exported=0
+while IFS= read -r -d '' key; do
+  IFS= read -r -d '' value || qa_die "unexpected Infisical response"
+  qa_is_listed_key "$key" || continue
+  export "$key=$value"
+  exported=$((exported + 1))
+done < <(printf '%s' "$QA_JSON" | "$QA_JQ" -j '.[] | .secretKey, "\u0000", .secretValue, "\u0000"')
+QA_JSON="" value=""
+[ "$exported" -gt 0 ] || qa_die "no listed QA key was found"
+
+export HOME="$QA_HOME" USER="$QA_USER" LOGNAME="$QA_USER" SHELL=/bin/bash \
+  PATH=/usr/local/bin:/usr/bin:/bin PLAYWRIGHT_BROWSERS_PATH="$QA_PLAYWRIGHT_BROWSERS_PATH"
+umask 022
+cd -- "$caller_dir" || qa_die "cannot return to the caller's directory"
+exec "$QA_SETPRIV" --reuid="$QA_USER" --regid="$QA_USER" --init-groups --no-new-privs \
+  --inh-caps=-all --bounding-set=-all -- "$@"

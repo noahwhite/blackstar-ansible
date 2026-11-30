@@ -1,0 +1,8 @@
+# Managed by the blackstar-ansible qa-runner role (OFF-1698). Do not edit by hand.
+#
+# The unprivileged qa probe account reaches root only through these four
+# root-owned read-only wrappers. sudo resets the environment and the entry has
+# no SETENV tag, so a caller cannot pass variables such as QA_INFISICAL_ENV_FILE
+# through to a wrapper. qa-canary and qa-names take no arguments ("").
+Defaults:qa env_reset, !setenv
+qa ALL=(root) NOPASSWD: /usr/local/sbin/qa-run, /usr/local/sbin/qa-canary "", /usr/local/sbin/qa-names "", /usr/local/sbin/qa-digest

@@ -1,0 +1,28 @@
+#!/bin/bash -p
+# qa-digest <KEY>... (OFF-1698): print the SHA-256 digest of each listed /qa key,
+# never a value. Each line is the first 12 hex characters of the SHA-256 of the
+# value plus one newline, then the key name: the digest compare of
+# docs/runbooks/qa-secrets-rotation.md (officina), procedure D.
+#
+# Invoked by qa through sudo (/etc/sudoers.d/officina-qa). Only keys of the
+# documented read-only set are accepted.
+QA_LIB=/usr/local/lib/officina-qa/qa-lib.sh
+# shellcheck source=qa-lib.sh
+. "$QA_LIB" || exit 1
+
+qa_clean_env
+[ "$#" -ge 1 ] || qa_die "usage: qa-digest <KEY>..."
+for key in "$@"; do
+  qa_is_listed_key "$key" || qa_die "not a listed QA key: refused"
+done
+set -o pipefail
+qa_fetch
+for key in "$@"; do
+  printf '%s' "$QA_JSON" | "$QA_JQ" -e --arg k "$key" 'any(.[]; .secretKey == $k)' >/dev/null \
+    || qa_die "$key is not in /qa"
+done
+for key in "$@"; do
+  sum=$(printf '%s' "$QA_JSON" | "$QA_JQ" -j --arg k "$key" \
+    'first(.[] | select(.secretKey == $k)) | .secretValue, "\n"' | sha256sum) || qa_die "digest failed"
+  printf '%s  %s\n' "${sum:0:12}" "$key"
+done

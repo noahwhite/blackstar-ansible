@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""OFF-1698: the QA runner's unprivileged `qa` probe account and its root-owned read-only wrappers.
+
+QA probes run as `qa`, which reaches root only through four wrappers in /usr/local/sbin:
+`qa-run <probe> [args]`, `qa-canary`, `qa-names` and `qa-digest <KEY>...`.
+These tests cover the exported key set, the dropped variables, the sudoers entries
+(including `visudo -cf`), file modes, group membership, and the shell syntax of each
+wrapper. The wrappers run for real against stub `infisical` and `setpriv` binaries,
+with every secret value checked against their argv logs and output.
+
+Run with
+    python3 -m unittest discover -s tests -v
+"""
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+import yaml
+
+ROLE = pathlib.Path(__file__).resolve().parent.parent / "roles" / "qa-runner"
+FILES = ROLE / "files"
+WRAPPERS = ("qa-run", "qa-canary", "qa-names", "qa-digest")
+LIB = FILES / "qa-lib.sh"
+SUDOERS = FILES / "sudoers-officina-qa"
+
+# The documented /qa read-only key set (officina docs/qa-automation.md).
+LISTED_KEYS = {
+    "QA_TEST_CUSTOMER_EMAIL",
+    "QA_TEST_CUSTOMER_PASSWORD",
+    "QA_OPERATOR_CF_ACCESS_CLIENT_ID",
+    "QA_OPERATOR_CF_ACCESS_CLIENT_SECRET",
+    "QA_MARKETING_CF_ACCESS_CLIENT_ID",
+    "QA_MARKETING_CF_ACCESS_CLIENT_SECRET",
+    "QA_PADDLE_SANDBOX_API_KEY",
+    "QA_GH_TOKEN",
+    "QA_LINEAR_API_KEY",
+    "QA_GRAFANA_SA_TOKEN",
+    "QA_GRAFANA_URL",
+}
+# Non-secret variables the probe environment may carry besides the listed keys.
+PROBE_BASE_ENV = {"PATH", "HOME", "LANG", "USER", "LOGNAME", "SHELL", "PLAYWRIGHT_BROWSERS_PATH"}
+# Variables bash itself may export into a child (never a secret).
+BASH_AUTO_ENV = {"PWD", "OLDPWD", "SHLVL", "_"}
+
+CLIENT_SECRET = "fake-bootstrap-client-secret-7f3a"
+ACCESS_TOKEN = "fake-infisical-access-token-91bd"
+# /qa as the stub serves it: every listed key but QA_GRAFANA_URL (absent on the live runner),
+# plus a key outside the listed set, which must never reach a probe.
+SECRETS = {k: f"value-of-{k.lower()}-c0ffee" for k in LISTED_KEYS - {"QA_GRAFANA_URL"}}
+# A value that would run a command or split words if anything evaluated it.
+SECRETS["QA_TEST_CUSTOMER_PASSWORD"] = "p@ss w=rd\n$(touch MARKER)`touch MARKER` \"'; x"
+SECRETS["QA_NOT_LISTED_SECRET"] = "value-of-unlisted-key-badd00d"
+SECRET_VALUES = [CLIENT_SECRET, ACCESS_TOKEN] + list(SECRETS.values())
+
+
+def digest(value):
+    """The wrapper's digest: the first 12 hex chars of SHA-256 over the value plus one newline."""
+    return hashlib.sha256((value + "\n").encode()).hexdigest()[:12]
+
+
+def replace_constant(text, name, value):
+    pattern = re.compile(rf"^{name}=.*$", re.M)
+    matches = pattern.findall(text)
+    if len(matches) != 1:
+        raise AssertionError(f"expected one {name}= line, found {len(matches)}")
+    return pattern.sub(lambda _: f"{name}={value}", text)
+
+
+class Harness:
+    """A copy of the wrappers wired to stub infisical/setpriv/canary in a temp tree."""
+
+    def __init__(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.log = self.tmp / "argv.log"
+        self.log.touch()
+        self.envfile = self.tmp / "infisical.env"
+        self.envfile.write_text(
+            "QA_INFISICAL_HOST=https://infisical.example\n"
+            "QA_INFISICAL_PROJECT_ID=proj-123\n"
+            "QA_INFISICAL_ENV=dev\n"
+            "QA_INFISICAL_PATH=/qa\n"
+            "QA_INFISICAL_CLIENT_ID=client-id-abc\n"
+            f"QA_INFISICAL_CLIENT_SECRET={CLIENT_SECRET}\n"
+        )
+        self.secrets_json = self.tmp / "secrets.json"
+        self.secrets_json.write_text(
+            json.dumps([{"secretKey": k, "secretValue": v} for k, v in sorted(SECRETS.items())])
+        )
+        self._stub(
+            "infisical",
+            f"""#!/bin/bash
+printf '%s\\x1f' infisical "$@" >> {self.log}; printf '\\n' >> {self.log}
+[ -e {self.tmp}/fail-login ] && [ "$1" = login ] && exit 1
+case "$1" in
+  login)
+    [ "$INFISICAL_UNIVERSAL_AUTH_CLIENT_ID" = client-id-abc ] || exit 2
+    [ "$INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET" = '{CLIENT_SECRET}' ] || exit 2
+    printf '%s\\n' '{ACCESS_TOKEN}' ;;
+  secrets)
+    [ "$INFISICAL_TOKEN" = '{ACCESS_TOKEN}' ] || exit 3
+    cat {self.secrets_json} ;;
+  *) exit 4 ;;
+esac
+""",
+        )
+        self._stub(
+            "setpriv",
+            f"""#!/bin/bash
+printf '%s\\x1f' setpriv "$@" >> {self.log}; printf '\\n' >> {self.log}
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+""",
+        )
+        self._stub(
+            "canary",
+            f"""#!/bin/bash
+printf '%s\\x1f' canary "$@" >> {self.log}; printf '\\n' >> {self.log}
+python3 -c 'import json,os,sys; json.dump(dict(os.environ), open(sys.argv[1], "w"))' {self.tmp}/canary-env.json
+echo CANARY-RAN
+""",
+        )
+        self.probe = self._stub(
+            "probe",
+            """#!/usr/bin/python3
+import json, os, sys
+json.dump({"env": dict(os.environ), "argv": sys.argv[1:], "cwd": os.getcwd()}, open(sys.argv[1], "w"))
+""",
+        )
+        lib = LIB.read_text()
+        lib = replace_constant(lib, "QA_ENV_FILE", str(self.envfile))
+        lib = replace_constant(lib, "QA_INFISICAL", str(self.bin / "infisical"))
+        lib = replace_constant(lib, "QA_SETPRIV", str(self.bin / "setpriv"))
+        lib = replace_constant(lib, "QA_CANARY", str(self.bin / "canary"))
+        self.lib = self.tmp / "qa-lib.sh"
+        self.lib.write_text(lib)
+        self.wrappers = {}
+        for name in WRAPPERS:
+            text = replace_constant((FILES / name).read_text(), "QA_LIB", str(self.lib))
+            path = self.tmp / name
+            path.write_text(text)
+            path.chmod(0o755)
+            self.wrappers[name] = path
+
+    def _stub(self, name, text):
+        path = self.bin / name
+        path.write_text(text)
+        path.chmod(0o755)
+        return path
+
+    def run(self, name, *args, env=None, cwd=None):
+        base = {"PATH": os.environ["PATH"]}
+        base.update(env or {})
+        return subprocess.run(
+            [str(self.wrappers[name]), *args],
+            capture_output=True,
+            text=True,
+            env=base,
+            cwd=cwd or self.tmp,
+            timeout=60,
+        )
+
+    def calls(self):
+        return [line.split("\x1f")[:-1] for line in self.log.read_text().splitlines()]
+
+    def cleanup(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class WrapperCase(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+        self.addCleanup(self.h.cleanup)
+
+    def assert_no_secret_leak(self, *texts):
+        """No secret value in any stub's argv, nor in the given wrapper output."""
+        argv = self.h.log.read_text()
+        for value in SECRET_VALUES:
+            for chunk in value.splitlines():
+                if len(chunk) >= 8:
+                    self.assertNotIn(chunk, argv, "secret value on a process command line")
+                    for text in texts:
+                        self.assertNotIn(chunk, text, "secret value in wrapper output")
+        self.assertFalse((self.h.tmp / "MARKER").exists(), "a secret value was evaluated")
+
+
+class WrapperSyntax(unittest.TestCase):
+    def test_each_wrapper_and_the_library_parse(self):
+        for path in [FILES / n for n in WRAPPERS] + [LIB, FILES / "qa-canary.sh"]:
+            with self.subTest(path=path.name):
+                subprocess.run(["bash", "-n", str(path)], check=True)
+
+    def test_wrappers_run_bash_in_privileged_mode(self):
+        """-p: bash ignores BASH_ENV, ENV, SHELLOPTS and exported functions from the caller."""
+        for name in WRAPPERS:
+            with self.subTest(wrapper=name):
+                self.assertEqual((FILES / name).read_text().splitlines()[0], "#!/bin/bash -p")
+
+    def test_library_key_list_is_the_documented_set(self):
+        m = re.search(r"^QA_KEYS=\(([^)]*)\)", LIB.read_text(), re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(set(m.group(1).split()), LISTED_KEYS)
+        self.assertEqual(len(m.group(1).split()), len(LISTED_KEYS))
+
+
+class QaRun(WrapperCase):
+    def run_probe(self, *extra, env=None):
+        out = self.h.tmp / "probe.json"
+        res = self.h.run("qa-run", str(self.h.probe), str(out), *extra, env=env)
+        return res, (json.loads(out.read_text()) if out.exists() else None)
+
+    def test_probe_gets_only_the_listed_keys_present_in_qa(self):
+        res, seen = self.run_probe("--flag", "two words")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        env = seen["env"]
+        secret_keys = {k for k in env if k.startswith("QA_")}
+        self.assertEqual(secret_keys, set(SECRETS) & LISTED_KEYS)
+        for k in secret_keys:
+            self.assertEqual(env[k], SECRETS[k])
+        self.assertLessEqual(set(env) - secret_keys, PROBE_BASE_ENV | BASH_AUTO_ENV)
+        self.assertEqual(seen["argv"][1:], ["--flag", "two words"])
+        self.assertEqual(res.stdout, "")
+        self.assert_no_secret_leak(res.stdout, res.stderr)
+
+    def test_probe_identity_and_privilege_drop(self):
+        res, seen = self.run_probe()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        env = seen["env"]
+        self.assertEqual((env["USER"], env["LOGNAME"], env["HOME"]), ("qa", "qa", "/home/qa"))
+        self.assertEqual(env["PLAYWRIGHT_BROWSERS_PATH"], "/opt/ms-playwright")
+        setpriv = [c for c in self.h.calls() if c[0] == "setpriv"]
+        self.assertEqual(len(setpriv), 1)
+        args = setpriv[0][1:]
+        for flag in ("--reuid=qa", "--regid=qa", "--init-groups", "--no-new-privs"):
+            self.assertIn(flag, args)
+        self.assertEqual(args[args.index("--") + 1], str(self.h.probe))
+
+    def test_infisical_credentials_are_dropped(self):
+        res, seen = self.run_probe()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for k in seen["env"]:
+            self.assertFalse(k.startswith("INFISICAL"), k)
+            self.assertFalse(k.startswith("QA_INFISICAL"), k)
+
+    def test_caller_environment_is_ignored(self):
+        evil = self.h.tmp / "evil.env"
+        evil.write_text("QA_INFISICAL_CLIENT_SECRET=attacker\n")
+        hook = self.h.tmp / "hook.sh"
+        hook.write_text(f"touch {self.h.tmp}/HOOK\n")
+        res, seen = self.run_probe(
+            env={
+                "QA_INFISICAL_ENV_FILE": str(evil),
+                "INFISICAL_TOKEN": "caller-token",
+                "INFISICAL_API_URL": "https://attacker.example",
+                "BASH_ENV": str(hook),
+                "ENV": str(hook),
+                "SHELLOPTS": "xtrace",
+                "BASH_FUNC_qa_die%%": "() { touch HOOK; }",
+                "LD_PRELOAD": "/nonexistent.so",
+                "HOME": "/tmp",
+                "QA_GH_TOKEN": "caller-supplied",
+            }
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse((self.h.tmp / "HOOK").exists())
+        env = seen["env"]
+        for k in ("QA_INFISICAL_ENV_FILE", "INFISICAL_TOKEN", "INFISICAL_API_URL", "BASH_ENV", "ENV", "LD_PRELOAD"):
+            self.assertNotIn(k, env)
+        self.assertEqual(env["QA_GH_TOKEN"], SECRETS["QA_GH_TOKEN"])
+        self.assertEqual(env["HOME"], "/home/qa")
+        self.assertNotIn("xtrace", res.stderr)
+
+    def test_login_failure_runs_no_probe(self):
+        (self.h.tmp / "fail-login").touch()
+        res, seen = self.run_probe()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIsNone(seen)
+        self.assertEqual([c for c in self.h.calls() if c[0] == "setpriv"], [])
+        self.assert_no_secret_leak(res.stdout, res.stderr)
+
+    def test_no_probe_is_refused(self):
+        res = self.h.run("qa-run")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.h.calls(), [])
+
+    def test_infisical_gets_credentials_by_environment_only(self):
+        res, _ = self.run_probe()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        calls = [c for c in self.h.calls() if c[0] == "infisical"]
+        self.assertEqual([c[1] for c in calls], ["login", "secrets"])
+        self.assertIn("--domain=https://infisical.example/api", calls[0])
+        self.assertIn("--path=/qa", calls[1])
+        self.assertIn("--projectId=proj-123", calls[1])
+        self.assert_no_secret_leak(res.stdout, res.stderr)
+
+    def test_probe_runs_in_the_callers_directory(self):
+        work = self.h.tmp / "work"
+        work.mkdir()
+        out = self.h.tmp / "probe.json"
+        res = self.h.run("qa-run", str(self.h.probe), str(out), cwd=work)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(out.read_text())["cwd"], str(work))
+
+
+class QaNames(WrapperCase):
+    def test_prints_sorted_names_only(self):
+        res = self.h.run("qa-names")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.splitlines(), sorted(SECRETS))
+        self.assert_no_secret_leak(res.stdout, res.stderr)
+
+    def test_refuses_arguments(self):
+        res = self.h.run("qa-names", "--plain")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.h.calls(), [])
+
+
+class QaDigest(WrapperCase):
+    def test_prints_digests_only(self):
+        keys = ["QA_GH_TOKEN", "QA_TEST_CUSTOMER_PASSWORD"]
+        res = self.h.run("qa-digest", *keys)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.splitlines(), [f"{digest(SECRETS[k])}  {k}" for k in keys])
+        self.assert_no_secret_leak(res.stdout, res.stderr)
+
+    def test_refuses_keys_outside_the_listed_set(self):
+        for key in ("QA_NOT_LISTED_SECRET", "QA_INFISICAL_CLIENT_SECRET", "../x", "QA_GH_TOKEN;id", ""):
+            with self.subTest(key=key):
+                res = self.h.run("qa-digest", key)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(res.stdout, "")
+        self.assertEqual(self.h.calls(), [])
+
+    def test_refuses_no_key(self):
+        self.assertNotEqual(self.h.run("qa-digest").returncode, 0)
+
+    def test_listed_key_absent_from_qa_fails(self):
+        res = self.h.run("qa-digest", "QA_GRAFANA_URL")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(res.stdout, "")
+
+
+class QaCanary(WrapperCase):
+    def test_runs_the_canary_with_a_clean_environment(self):
+        res = self.h.run("qa-canary", env={"QA_INFISICAL_ENV_FILE": "/tmp/evil", "INFISICAL_TOKEN": "x"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("CANARY-RAN", res.stdout)
+        env = json.loads((self.h.tmp / "canary-env.json").read_text())
+        self.assertNotIn("QA_INFISICAL_ENV_FILE", env)
+        self.assertNotIn("INFISICAL_TOKEN", env)
+        self.assertEqual(env["HOME"], "/root")
+        self.assertEqual(env.get("PWD", "/"), "/")
+
+    def test_refuses_arguments(self):
+        res = self.h.run("qa-canary", "x")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.h.calls(), [])
+
+
+class Sudoers(unittest.TestCase):
+    def setUp(self):
+        self.text = SUDOERS.read_text()
+        self.rules = [l for l in self.text.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+
+    def test_visudo_accepts_the_file(self):
+        visudo = shutil.which("visudo") or "/usr/sbin/visudo"
+        self.assertTrue(os.path.exists(visudo), "visudo is required for this test")
+        subprocess.run([visudo, "-cf", str(SUDOERS)], check=True, capture_output=True)
+
+    def test_qa_may_run_only_the_four_wrappers_as_root(self):
+        user_rules = [l for l in self.rules if not l.startswith("Defaults")]
+        self.assertEqual(
+            user_rules,
+            [
+                "qa ALL=(root) NOPASSWD: /usr/local/sbin/qa-run, /usr/local/sbin/qa-canary \"\", "
+                "/usr/local/sbin/qa-names \"\", /usr/local/sbin/qa-digest"
+            ],
+        )
+
+    def test_environment_is_reset_and_never_settable(self):
+        self.assertIn("Defaults:qa env_reset, !setenv", self.rules)
+        self.assertNotRegex("\n".join(self.rules), r"SETENV|env_keep|ALL\s*$|\(ALL")
+
+
+class RoleTasks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tasks = yaml.safe_load((ROLE / "tasks" / "main.yml").read_text())
+        cls.defaults = yaml.safe_load((ROLE / "defaults" / "main.yml").read_text())
+
+    def task(self, name):
+        found = [t for t in self.tasks if t.get("name") == name]
+        self.assertEqual(len(found), 1, name)
+        return found[0]
+
+    def test_qa_account(self):
+        user = self.task("Create the unprivileged qa probe account")["ansible.builtin.user"]
+        self.assertEqual(user["name"], "{{ qa_user }}")
+        self.assertEqual(user["shell"], "/bin/bash")
+        self.assertEqual(user["groups"], "")
+        self.assertIs(user["append"], False)
+        self.assertEqual(self.defaults["qa_user"], "qa")
+
+    def test_probe_workdir_owned_by_qa(self):
+        f = self.task("Create the qa probe working directory")["ansible.builtin.file"]
+        self.assertEqual(f["path"], "{{ qa_probe_workdir }}")
+        self.assertEqual((f["owner"], f["group"], f["mode"]), ("{{ qa_user }}", "{{ qa_user }}", "0750"))
+        self.assertEqual(self.defaults["qa_probe_workdir"], "/opt/qa/work")
+
+    def test_qa_workdir_is_root_owned(self):
+        f = self.task("Ensure the QA working directory exists")["ansible.builtin.file"]
+        self.assertEqual((f["owner"], f["group"], f["mode"]), ("root", "root", "0755"))
+
+    def test_credential_directory_is_root_only_and_contents_unmanaged(self):
+        f = self.task("Restrict the QA credential directory to root")["ansible.builtin.file"]
+        self.assertEqual(f["path"], "/etc/officina-qa")
+        self.assertEqual((f["state"], f["owner"], f["group"], f["mode"]), ("directory", "root", "root", "0700"))
+        self.assertNotIn("recurse", f)
+        for t in self.tasks:
+            for module in ("ansible.builtin.copy", "ansible.builtin.template", "ansible.builtin.lineinfile"):
+                dest = str((t.get(module) or {}).get("dest", ""))
+                self.assertFalse(dest.startswith("/etc/officina-qa"), t.get("name"))
+
+    def test_wrappers_and_library_are_root_owned(self):
+        lib = self.task("Install the QA wrapper library")["ansible.builtin.copy"]
+        self.assertEqual((lib["owner"], lib["group"], lib["mode"]), ("root", "root", "0644"))
+        self.assertEqual(lib["dest"], "/usr/local/lib/officina-qa/qa-lib.sh")
+        libdir = self.task("Create the QA wrapper library directory")["ansible.builtin.file"]
+        self.assertEqual((libdir["owner"], libdir["group"], libdir["mode"]), ("root", "root", "0755"))
+        w = self.task("Install the QA read-only wrappers")
+        self.assertEqual(sorted(w["loop"]), sorted(WRAPPERS))
+        c = w["ansible.builtin.copy"]
+        self.assertEqual(c["dest"], "/usr/local/sbin/{{ item }}")
+        self.assertEqual((c["owner"], c["group"], c["mode"]), ("root", "root", "0755"))
+        canary = self.task("Deliver the QA canary script")["ansible.builtin.copy"]
+        self.assertEqual((canary["owner"], canary["group"], canary["mode"]), ("root", "root", "0755"))
+
+    def test_sudoers_installed_validated(self):
+        s = self.task("Install the qa sudoers entries")["ansible.builtin.copy"]
+        self.assertEqual(s["src"], "sudoers-officina-qa")
+        self.assertEqual(s["dest"], "/etc/sudoers.d/officina-qa")
+        self.assertEqual((s["owner"], s["group"], s["mode"]), ("root", "root", "0440"))
+        self.assertEqual(s["validate"], "visudo -cf %s")
+
+    def test_sudoers_installed_after_the_wrappers(self):
+        names = [t.get("name") for t in self.tasks]
+        self.assertLess(names.index("Install the QA read-only wrappers"), names.index("Install the qa sudoers entries"))
+        self.assertLess(names.index("Install the QA wrapper library"), names.index("Install the qa sudoers entries"))
+
+    def test_playwright_cache_is_out_of_root_and_shared(self):
+        cache = self.defaults["qa_playwright_cache"]
+        self.assertEqual(cache, "/opt/ms-playwright")
+        install = self.task("Install the Playwright browser and its OS dependencies")
+        self.assertEqual(install["environment"]["PLAYWRIGHT_BROWSERS_PATH"], "{{ qa_playwright_cache }}")
+        self.assertEqual(install["ansible.builtin.command"]["creates"], "{{ qa_playwright_cache }}")
+        d = self.task("Make the Playwright browser cache readable by qa")["ansible.builtin.file"]
+        self.assertEqual((d["path"], d["owner"], d["group"], d["mode"]), ("{{ qa_playwright_cache }}", "root", "root", "0755"))
+        lib = LIB.read_text()
+        self.assertRegex(lib, r"PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright\b")
+
+
+if __name__ == "__main__":
+    unittest.main()

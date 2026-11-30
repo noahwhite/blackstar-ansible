@@ -1,0 +1,13 @@
+#!/bin/bash -p
+# qa-canary (OFF-1698): run the QA canary (/opt/qa/canary.sh) for the qa account.
+#
+# Invoked by qa through sudo (/etc/sudoers.d/officina-qa), no arguments. The
+# canary runs as root from a clean environment, so a caller cannot redirect its
+# credential file; it prints status codes per lane, never a value.
+QA_LIB=/usr/local/lib/officina-qa/qa-lib.sh
+# shellcheck source=qa-lib.sh
+. "$QA_LIB" || exit 1
+
+qa_clean_env
+[ "$#" -eq 0 ] || qa_die "usage: qa-canary"
+exec /bin/bash "$QA_CANARY"

@@ -1,0 +1,13 @@
+#!/bin/bash -p
+# qa-names (OFF-1698): print the /qa key names, one per line, never a value.
+#
+# Invoked by qa through sudo (/etc/sudoers.d/officina-qa), no arguments.
+QA_LIB=/usr/local/lib/officina-qa/qa-lib.sh
+# shellcheck source=qa-lib.sh
+. "$QA_LIB" || exit 1
+
+qa_clean_env
+[ "$#" -eq 0 ] || qa_die "usage: qa-names"
+set -o pipefail
+qa_fetch
+qa_names
