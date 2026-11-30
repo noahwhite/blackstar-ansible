@@ -100,11 +100,13 @@
 
 # Recursive with symbolic X, so a browser unpacked under a tight root umask is
 # still traversable and executable by qa, and nothing in it is writable by qa.
+# follow: false, so a symlink in the cache never re-modes its target.
 - name: Make the Playwright browser cache readable by qa
   ansible.builtin.file:
     path: "{{ qa_playwright_cache }}"
     state: directory
     recurse: true
+    follow: false
     owner: root
     group: root
     mode: "u=rwX,go=rX"

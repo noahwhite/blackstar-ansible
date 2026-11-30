@@ -179,6 +179,9 @@ json.dump({"env": dict(os.environ), "argv": sys.argv[1:], "cwd": os.getcwd()}, o
     def calls(self):
         return [line.split("\x1f")[:-1] for line in self.log.read_text().splitlines()]
 
+    def reset_calls(self):
+        self.log.write_text("")
+
     def cleanup(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -436,6 +439,43 @@ class QaRun(WrapperCase):
         self.assertIn("--env=dev", calls[1])
         self.assertIn("--path=/qa", calls[1])
 
+    def test_credential_file_forms_the_parser_cannot_mirror_are_refused(self):
+        """A form whose sourced meaning differs from a literal read stops before any login."""
+        good = {
+            "QA_INFISICAL_HOST": "https://infisical.example",
+            "QA_INFISICAL_PROJECT_ID": "proj-123",
+            "QA_INFISICAL_ENV": "dev",
+            "QA_INFISICAL_PATH": "/qa",
+            "QA_INFISICAL_CLIENT_ID": "client-id-abc",
+        }
+        bad_lines = {
+            "escaped quote": 'QA_INFISICAL_CLIENT_ID="client\\"id"',
+            "backslash": 'QA_INFISICAL_CLIENT_ID="client\\\\id"',
+            "dollar": 'QA_INFISICAL_CLIENT_ID="client$id"',
+            "backtick": 'QA_INFISICAL_CLIENT_ID="client`id`"',
+            "unclosed quote": "QA_INFISICAL_CLIENT_ID='client-id-abc",
+            "unquoted whitespace": "QA_INFISICAL_CLIENT_ID=client id",
+            "unquoted dollar": "QA_INFISICAL_CLIENT_ID=client$id",
+            "text after quote": 'QA_INFISICAL_CLIENT_ID="client"id',
+        }
+        for label, bad in bad_lines.items():
+            with self.subTest(label):
+                lines = [f"{k}={v}" for k, v in good.items() if k != "QA_INFISICAL_CLIENT_ID"]
+                lines += [bad, f"QA_INFISICAL_CLIENT_SECRET='{CLIENT_SECRET}'"]
+                self.h.envfile.write_text("\n".join(lines) + "\n")
+                self.h.reset_calls()
+                res = self.h.run("qa-run", str(self.h.probe), str(self.h.tmp / "probe.json"))
+                self.assertNotEqual(res.returncode, 0, label)
+                self.assertIn("unsupported syntax in the QA credential file (line 5", res.stderr)
+                self.assertEqual(self.h.calls(), [], label)
+                self.assert_no_secret_leak(res.stdout, res.stderr)
+
+    def test_unreadable_environ_fails_closed(self):
+        lib = LIB.read_text()
+        guard = lib.index('if ! [ -r "/proc/$$/environ" ]; then')
+        self.assertLess(guard, lib.index('read -r -d \'\' QA__name < "/proc/$$/environ"'))
+        self.assertIn("exit 1", lib[guard:lib.index("fi", guard)])
+
     def test_probe_runs_in_the_callers_directory(self):
         work = self.h.tmp / "work"
         work.mkdir()
@@ -650,6 +690,8 @@ class RoleTasks(unittest.TestCase):
         # traversable and executable by qa, whatever umask the browser was unpacked under.
         self.assertIs(d["recurse"], True)
         self.assertEqual(d["mode"], "u=rwX,go=rX")
+        # A symlink in the cache must never re-mode its target as root.
+        self.assertIs(d["follow"], False)
         lib = LIB.read_text()
         self.assertRegex(lib, r"PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright\b")
 
