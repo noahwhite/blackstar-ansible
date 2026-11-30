@@ -448,15 +448,33 @@ class QaRun(WrapperCase):
             "QA_INFISICAL_PATH": "/qa",
             "QA_INFISICAL_CLIENT_ID": "client-id-abc",
         }
+        # Every bad line carries the marker zq9mk, which must never reach any output.
         bad_lines = {
-            "escaped quote": 'QA_INFISICAL_CLIENT_ID="client\\"id"',
-            "backslash": 'QA_INFISICAL_CLIENT_ID="client\\\\id"',
-            "dollar": 'QA_INFISICAL_CLIENT_ID="client$id"',
-            "backtick": 'QA_INFISICAL_CLIENT_ID="client`id`"',
-            "unclosed quote": "QA_INFISICAL_CLIENT_ID='client-id-abc",
-            "unquoted whitespace": "QA_INFISICAL_CLIENT_ID=client id",
-            "unquoted dollar": "QA_INFISICAL_CLIENT_ID=client$id",
-            "text after quote": 'QA_INFISICAL_CLIENT_ID="client"id',
+            "escaped quote": 'QA_INFISICAL_CLIENT_ID="zq9mk\\"id"',
+            "backslash": 'QA_INFISICAL_CLIENT_ID="zq9mk\\\\id"',
+            "dollar": 'QA_INFISICAL_CLIENT_ID="zq9mk$id"',
+            "backtick": 'QA_INFISICAL_CLIENT_ID="zq9mk`id`"',
+            "unclosed quote": "QA_INFISICAL_CLIENT_ID='zq9mk-abc",
+            "unquoted whitespace": "QA_INFISICAL_CLIENT_ID=zq9mk id",
+            "unquoted dollar": "QA_INFISICAL_CLIENT_ID=zq9mk$id",
+            "text after quote": 'QA_INFISICAL_CLIENT_ID="zq9mk"id',
+            "comment glued to quote": 'QA_INFISICAL_CLIENT_ID="zq9mk"#x',
+            "command after quote": 'QA_INFISICAL_CLIENT_ID="zq9mk";id',
+            "unquoted semicolon": "QA_INFISICAL_CLIENT_ID=zq9mk;id",
+            "unquoted ampersand": "QA_INFISICAL_CLIENT_ID=zq9mk&id",
+            "unquoted pipe": "QA_INFISICAL_CLIENT_ID=zq9mk|id",
+            "unquoted redirect": "QA_INFISICAL_CLIENT_ID=zq9mk>out",
+            "unquoted parens": "QA_INFISICAL_CLIENT_ID=(zq9mk)",
+            "unquoted glued hash": "QA_INFISICAL_CLIENT_ID=zq9mk#id",
+            "leading tilde": "QA_INFISICAL_CLIENT_ID=~/zq9mk",
+            "tilde after colon": "QA_INFISICAL_CLIENT_ID=a:~/zq9mk",
+            "carriage return unquoted": "QA_INFISICAL_CLIENT_ID=zq9mk\r",
+            "carriage return after quote": 'QA_INFISICAL_CLIENT_ID="zq9mk"\r',
+            "carriage return in single quotes": "QA_INFISICAL_CLIENT_ID='zq9mk\rid'",
+            "vertical tab": "QA_INFISICAL_CLIENT_ID=zq9mk\x0bid",
+            "form feed": "QA_INFISICAL_CLIENT_ID=zq9mk\x0cid",
+            "invalid name": "QA INFISICAL_CLIENT_ID=zq9mk",
+            "not an assignment": "zq9mk",
         }
         for label, bad in bad_lines.items():
             with self.subTest(label):
@@ -467,14 +485,52 @@ class QaRun(WrapperCase):
                 res = self.h.run("qa-run", str(self.h.probe), str(self.h.tmp / "probe.json"))
                 self.assertNotEqual(res.returncode, 0, label)
                 self.assertIn("unsupported syntax in the QA credential file (line 5", res.stderr)
+                self.assertNotIn("zq9mk", res.stdout + res.stderr, label)
                 self.assertEqual(self.h.calls(), [], label)
                 self.assert_no_secret_leak(res.stdout, res.stderr)
 
-    def test_unreadable_environ_fails_closed(self):
+    def test_single_quoted_value_is_literal_as_when_sourced(self):
+        literal = 'p$1\\x`y"z#w'
+        self.h.envfile.write_text(
+            "QA_INFISICAL_HOST=https://infisical.example\n"
+            f"QA_INFISICAL_PROJECT_ID='{literal}' # project\n"
+            "QA_INFISICAL_ENV=dev\n"
+            "QA_INFISICAL_PATH=/qa\n"
+            "QA_INFISICAL_CLIENT_ID=client-id-abc\n"
+            f"QA_INFISICAL_CLIENT_SECRET='{CLIENT_SECRET}'\n"
+        )
+        sourced = subprocess.run(
+            ["/bin/bash", "-c", '. "$1"; printf "%s" "$QA_INFISICAL_PROJECT_ID"', "_", str(self.h.envfile)],
+            capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"}, check=True)
+        self.assertEqual(sourced.stdout, literal)
+        res, _ = self.run_probe()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        calls = [c for c in self.h.calls() if c[0] == "infisical"]
+        self.assertIn(f"--projectId={literal}", calls[1])
+
+    def _source_lib_with_environ(self, environ_path):
+        """Source a copy of the library whose environ path is environ_path, from an empty environment."""
         lib = LIB.read_text()
-        guard = lib.index('if ! [ -r "/proc/$$/environ" ]; then')
-        self.assertLess(guard, lib.index('read -r -d \'\' QA__name < "/proc/$$/environ"'))
-        self.assertIn("exit 1", lib[guard:lib.index("fi", guard)])
+        self.assertEqual(lib.count('"/proc/$$/environ"'), 1)
+        copy = self.h.tmp / "qa-lib-environ.sh"
+        copy.write_text(lib.replace('"/proc/$$/environ"', f'"{environ_path}"'))
+        driver = self.h.tmp / "environ-driver"
+        driver.write_text(f'. "{copy}"\necho reached-after-guard\n')
+        return subprocess.run(["/usr/bin/env", "-i", "/bin/bash", "-p", str(driver)],
+                              capture_output=True, text=True, timeout=30)
+
+    def test_unreadable_environ_fails_closed(self):
+        res = self._source_lib_with_environ(self.h.tmp / "no-such-environ")
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("cannot read /proc/", res.stderr)
+        self.assertNotIn("reached-after-guard", res.stdout)
+
+    def test_empty_environ_continues(self):
+        empty = self.h.tmp / "empty-environ"
+        empty.write_text("")
+        res = self._source_lib_with_environ(empty)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("reached-after-guard", res.stdout)
 
     def test_probe_runs_in_the_callers_directory(self):
         work = self.h.tmp / "work"

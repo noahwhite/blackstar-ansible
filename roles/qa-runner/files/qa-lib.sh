@@ -13,15 +13,23 @@
 # every child. The initial environment of this process is fixed at exec, so an
 # empty /proc/$$/environ cannot be faked by the caller; no secret exists yet.
 # (A /proc file reports size 0, so test for a first entry, not with -s.)
-# An unreadable environ fails closed: it cannot prove the environment is empty.
-if ! [ -r "/proc/$$/environ" ]; then
-  printf '%s: cannot read /proc/%s/environ\n' "${0##*/}" "$$" >&2
-  exit 1
-fi
-if IFS= read -r -d '' QA__name < "/proc/$$/environ"; then
-  exec /usr/bin/env -i /bin/bash -p -- "$0" "$@"
-  exit 1
-fi
+# The read itself decides: 0 is a first entry (re-exec), 1 is an empty
+# environment, and an environ that cannot be opened leaves QA__rc at 2, which
+# fails closed because it cannot prove the environment is empty.
+QA__rc=2
+{ IFS= read -r -d '' QA__name; QA__rc=$?; } < "/proc/$$/environ" 2>/dev/null
+case "$QA__rc" in
+  0)
+    exec /usr/bin/env -i /bin/bash -p -- "$0" "$@"
+    exit 1
+    ;;
+  1) ;;
+  *)
+    printf '%s: cannot read /proc/%s/environ\n' "${0##*/}" "$$" >&2
+    exit 1
+    ;;
+esac
+unset -v QA__rc
 
 # Drop every inherited variable first, before this file assigns anything: a
 # variable the caller exported keeps its export flag when reassigned, so
@@ -67,29 +75,35 @@ qa_is_listed_key() {
 }
 
 # Read the bootstrap credential file as data (never sourced) into shell-local
-# variables, then log in. Sets QA_TOKEN (not exported). Accepts the subset of
-# shell assignment syntax that reads the same here as under the canary's
-# sourcing: blank and comment lines, leading whitespace, an `export ` prefix,
-# single- or double-quoted values, and a trailing comment after a value. Any
-# form whose shell meaning this parser would not reproduce (escapes, expansion,
-# an unclosed quote, unquoted whitespace, text after a closing quote) is
-# rejected with the line number, never the line, so no secret is printed.
+# variables, then log in. Sets QA_TOKEN (not exported). Accepts only the subset
+# of shell assignment syntax that reads the same here as under the canary's
+# sourcing, as an allowlist:
+#   - blank lines, comment lines, leading spaces and tabs, an `export ` prefix;
+#   - a NAME that is a shell identifier;
+#   - a single-quoted value (anything but a single quote), a double-quoted value
+#     with no backslash, dollar or backtick, or an unquoted value made only of
+#     the literal characters A-Z a-z 0-9 . _ / : @ % + , = - (so no `~`);
+#   - after the value, nothing, or spaces/tabs and then optionally a `#` comment.
+# Anything else, a carriage return anywhere included, is refused with the line
+# number, never the line, so no secret is printed.
 qa_login() {
   local line key value quote rest n=0 host="" cid="" csec=""
   [ -r "$QA_ENV_FILE" ] || qa_die "cannot read the QA credential file"
   QA_PROJECT="" QA_ENVIRONMENT="" QA_FOLDER=""
   while IFS= read -r line || [ -n "$line" ]; do
     n=$((n + 1))
-    line=${line#"${line%%[![:space:]]*}"}
+    case "$line" in *$'\r'*) qa_die "unsupported syntax in the QA credential file (line $n: carriage return)" ;; esac
+    line=${line#"${line%%[![:blank:]]*}"}
     case "$line" in '' | '#'*) continue ;; esac
     case "$line" in
-      export[[:space:]]*)
+      export[[:blank:]]*)
         line=${line#export}
-        line=${line#"${line%%[![:space:]]*}"}
+        line=${line#"${line%%[![:blank:]]*}"}
         ;;
     esac
-    case "$line" in *=*) ;; *) continue ;; esac
+    case "$line" in *=*) ;; *) qa_die "unsupported syntax in the QA credential file (line $n: not an assignment)" ;; esac
     key=${line%%=*}
+    case "$key" in '' | [0-9]* | *[!A-Za-z0-9_]*) qa_die "unsupported syntax in the QA credential file (line $n: invalid name)" ;; esac
     value=${line#*=}
     case "$value" in
       \"* | \'*)
@@ -101,14 +115,23 @@ qa_login() {
         if [ "$quote" = '"' ]; then
           case "$value" in *[\\\$\`]*) qa_die "unsupported syntax in the QA credential file (line $n: escape or expansion)" ;; esac
         fi
-        rest=${rest#"${rest%%[![:space:]]*}"}
-        case "$rest" in '' | '#'*) ;; *) qa_die "unsupported syntax in the QA credential file (line $n: text after the closing quote)" ;; esac
         ;;
       *)
-        value=${value%%[[:space:]]#*}
-        value=${value%"${value##*[![:space:]]}"}
-        case "$value" in *[[:space:]\\\$\`\"\']*) qa_die "unsupported syntax in the QA credential file (line $n: unquoted whitespace, quote, escape or expansion)" ;; esac
+        rest=${value#"${value%%[[:blank:]]*}"}
+        value=${value%%[[:blank:]]*}
+        case "$value" in
+          *[!A-Za-z0-9._/:@%+,=-]*) qa_die "unsupported syntax in the QA credential file (line $n: unquoted value outside the literal set)" ;;
+        esac
         ;;
+    esac
+    # Only spaces/tabs, then optionally a comment; a `#` must follow a blank.
+    case "$rest" in
+      '') ;;
+      [[:blank:]]*)
+        rest=${rest#"${rest%%[![:blank:]]*}"}
+        case "$rest" in '' | '#'*) ;; *) qa_die "unsupported syntax in the QA credential file (line $n: text after the value)" ;; esac
+        ;;
+      *) qa_die "unsupported syntax in the QA credential file (line $n: text after the value)" ;;
     esac
     case "$key" in
       QA_INFISICAL_HOST) host=$value ;;
