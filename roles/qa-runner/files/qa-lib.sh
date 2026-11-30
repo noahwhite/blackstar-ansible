@@ -33,7 +33,7 @@ qa_clean_env() {
     unset "$v"
   done
   # /usr/local/bin holds role-installed tools (linear); every PATH directory is root-owned.
-  export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8
+  export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8
   umask 077
   cd / || qa_die "cannot change to /"
 }
@@ -82,9 +82,12 @@ qa_fetch() {
     || qa_die "reading the QA secrets failed"
   QA_TOKEN=""
   # Validate the whole response once, so no later reader can stop partway or read a null as a value.
+  # Keys must be non-empty and unique, so every wrapper sees the same value for a key.
   printf '%s' "$QA_JSON" | "$QA_JQ" -e 'type == "array" and all(.[]; type == "object"
       and (.secretKey | type) == "string" and (.secretValue | type) == "string"
-      and (.secretKey | contains("\u0000") | not) and (.secretValue | contains("\u0000") | not))' \
+      and (.secretKey | length > 0)
+      and (.secretKey | contains("\u0000") | not) and (.secretValue | contains("\u0000") | not))
+      and ((map(.secretKey) | unique | length) == length)' \
     >/dev/null 2>&1 || qa_die "unexpected Infisical response"
 }
 

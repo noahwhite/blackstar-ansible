@@ -24,6 +24,7 @@ while IFS= read -r -d '' key; do
   export "$key=$value"
   exported=$((exported + 1))
 done < <(printf '%s' "$QA_JSON" | "$QA_JQ" -j '.[] | .secretKey, "\u0000", .secretValue, "\u0000"')
+wait "$!" || qa_die "unexpected Infisical response"
 QA_JSON="" value=""
 [ "$exported" -gt 0 ] || qa_die "no listed QA key was found"
 

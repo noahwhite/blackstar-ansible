@@ -16,6 +16,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -304,10 +305,12 @@ class QaRun(WrapperCase):
         work.mkdir()
         target = self.h.tmp / "root-only"
         target.mkdir()
-        (self.h.tmp / "during-fetch.sh").write_text(f"rmdir {work} && ln -s {target} {work}\n")
+        (self.h.tmp / "during-fetch.sh").write_text(
+            f"rmdir {shlex.quote(str(work))} && ln -s {shlex.quote(str(target))} {shlex.quote(str(work))}\n")
         out = self.h.tmp / "probe.json"
         res = self.h.run("qa-run", str(self.h.probe), str(out), cwd=work)
         self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(work.is_symlink(), "the swap hook did not run")
         self.assertEqual((self.h.tmp / "setpriv-cwd").read_text().strip(), "/")
         args = [c for c in self.h.calls() if c[0] == "setpriv"][0]
         self.assertIn(f"--chdir={work}", args)
@@ -328,6 +331,10 @@ class QaRun(WrapperCase):
             "null value": [{"secretKey": "QA_GH_TOKEN", "secretValue": None}],
             "missing value": [{"secretKey": "QA_LINEAR_API_KEY"}],
             "non-string key": [{"secretKey": 7, "secretValue": "v-1234567890"}],
+            "empty key": [{"secretKey": "QA_GH_TOKEN", "secretValue": "ok-token-1234"},
+                          {"secretKey": "", "secretValue": "v-1234567890"}],
+            "duplicate key": [{"secretKey": "QA_GH_TOKEN", "secretValue": "first-token-1234"},
+                              {"secretKey": "QA_GH_TOKEN", "secretValue": "second-token-1234"}],
         }
         out = self.h.tmp / "probe.json"
         for label, payload in payloads.items():
@@ -413,7 +420,7 @@ class QaCanary(WrapperCase):
         self.assertEqual(env["HOME"], "/root")
         self.assertEqual(env.get("PWD", "/"), "/")
         # The role installs linear to /usr/local/bin, and the canary's Linear lane calls it by name.
-        self.assertEqual(env["PATH"].split(":"), ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"])
+        self.assertEqual(env["PATH"].split(":"), ["/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"])
 
     def test_refuses_arguments(self):
         res = self.h.run("qa-canary", "x")
