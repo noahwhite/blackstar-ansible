@@ -414,7 +414,7 @@ class QaRun(WrapperCase):
         self.assert_no_secret_leak(res.stdout, res.stderr)
 
     def test_credential_file_in_shell_assignment_forms(self):
-        """The wrappers read every assignment form the canary's `. infisical.env` accepts."""
+        """The wrappers read the allowlisted assignment forms exactly as the canary's `. infisical.env` does."""
         self.h.envfile.write_text(
             "# QA bootstrap credential\n"
             "\n"
@@ -450,33 +450,33 @@ class QaRun(WrapperCase):
         }
         # Every bad line carries the marker zq9mk, which must never reach any output.
         bad_lines = {
-            "escaped quote": 'QA_INFISICAL_CLIENT_ID="zq9mk\\"id"',
-            "backslash": 'QA_INFISICAL_CLIENT_ID="zq9mk\\\\id"',
-            "dollar": 'QA_INFISICAL_CLIENT_ID="zq9mk$id"',
-            "backtick": 'QA_INFISICAL_CLIENT_ID="zq9mk`id`"',
-            "unclosed quote": "QA_INFISICAL_CLIENT_ID='zq9mk-abc",
-            "unquoted whitespace": "QA_INFISICAL_CLIENT_ID=zq9mk id",
-            "unquoted dollar": "QA_INFISICAL_CLIENT_ID=zq9mk$id",
-            "text after quote": 'QA_INFISICAL_CLIENT_ID="zq9mk"id',
-            "comment glued to quote": 'QA_INFISICAL_CLIENT_ID="zq9mk"#x',
-            "command after quote": 'QA_INFISICAL_CLIENT_ID="zq9mk";id',
-            "unquoted semicolon": "QA_INFISICAL_CLIENT_ID=zq9mk;id",
-            "unquoted ampersand": "QA_INFISICAL_CLIENT_ID=zq9mk&id",
-            "unquoted pipe": "QA_INFISICAL_CLIENT_ID=zq9mk|id",
-            "unquoted redirect": "QA_INFISICAL_CLIENT_ID=zq9mk>out",
-            "unquoted parens": "QA_INFISICAL_CLIENT_ID=(zq9mk)",
-            "unquoted glued hash": "QA_INFISICAL_CLIENT_ID=zq9mk#id",
-            "leading tilde": "QA_INFISICAL_CLIENT_ID=~/zq9mk",
-            "tilde after colon": "QA_INFISICAL_CLIENT_ID=a:~/zq9mk",
-            "carriage return unquoted": "QA_INFISICAL_CLIENT_ID=zq9mk\r",
-            "carriage return after quote": 'QA_INFISICAL_CLIENT_ID="zq9mk"\r',
-            "carriage return in single quotes": "QA_INFISICAL_CLIENT_ID='zq9mk\rid'",
-            "vertical tab": "QA_INFISICAL_CLIENT_ID=zq9mk\x0bid",
-            "form feed": "QA_INFISICAL_CLIENT_ID=zq9mk\x0cid",
-            "invalid name": "QA INFISICAL_CLIENT_ID=zq9mk",
-            "not an assignment": "zq9mk",
+            "escaped quote": ('QA_INFISICAL_CLIENT_ID="zq9mk\\"id"', "escape or expansion"),
+            "backslash": ('QA_INFISICAL_CLIENT_ID="zq9mk\\\\id"', "escape or expansion"),
+            "dollar": ('QA_INFISICAL_CLIENT_ID="zq9mk$id"', "escape or expansion"),
+            "backtick": ('QA_INFISICAL_CLIENT_ID="zq9mk`id`"', "escape or expansion"),
+            "unclosed quote": ("QA_INFISICAL_CLIENT_ID='zq9mk-abc", "unclosed quote"),
+            "unquoted whitespace": ("QA_INFISICAL_CLIENT_ID=zq9mk id", "text after the value"),
+            "unquoted dollar": ("QA_INFISICAL_CLIENT_ID=zq9mk$id", "unquoted value outside the literal set"),
+            "text after quote": ('QA_INFISICAL_CLIENT_ID="zq9mk"id', "text after the value"),
+            "comment glued to quote": ('QA_INFISICAL_CLIENT_ID="zq9mk"#x', "text after the value"),
+            "command after quote": ('QA_INFISICAL_CLIENT_ID="zq9mk";id', "text after the value"),
+            "unquoted semicolon": ("QA_INFISICAL_CLIENT_ID=zq9mk;id", "unquoted value outside the literal set"),
+            "unquoted ampersand": ("QA_INFISICAL_CLIENT_ID=zq9mk&id", "unquoted value outside the literal set"),
+            "unquoted pipe": ("QA_INFISICAL_CLIENT_ID=zq9mk|id", "unquoted value outside the literal set"),
+            "unquoted redirect": ("QA_INFISICAL_CLIENT_ID=zq9mk>out", "unquoted value outside the literal set"),
+            "unquoted parens": ("QA_INFISICAL_CLIENT_ID=(zq9mk)", "unquoted value outside the literal set"),
+            "unquoted glued hash": ("QA_INFISICAL_CLIENT_ID=zq9mk#id", "unquoted value outside the literal set"),
+            "leading tilde": ("QA_INFISICAL_CLIENT_ID=~/zq9mk", "unquoted value outside the literal set"),
+            "tilde after colon": ("QA_INFISICAL_CLIENT_ID=a:~/zq9mk", "unquoted value outside the literal set"),
+            "carriage return unquoted": ("QA_INFISICAL_CLIENT_ID=zq9mk\r", "carriage return"),
+            "carriage return after quote": ('QA_INFISICAL_CLIENT_ID="zq9mk"\r', "carriage return"),
+            "carriage return in single quotes": ("QA_INFISICAL_CLIENT_ID='zq9mk\rid'", "carriage return"),
+            "vertical tab": ("QA_INFISICAL_CLIENT_ID=zq9mk\x0bid", "unquoted value outside the literal set"),
+            "form feed": ("QA_INFISICAL_CLIENT_ID=zq9mk\x0cid", "unquoted value outside the literal set"),
+            "invalid name": ("QA INFISICAL_CLIENT_ID=zq9mk", "invalid name"),
+            "not an assignment": ("zq9mk", "not an assignment"),
         }
-        for label, bad in bad_lines.items():
+        for label, (bad, reason) in bad_lines.items():
             with self.subTest(label):
                 lines = [f"{k}={v}" for k, v in good.items() if k != "QA_INFISICAL_CLIENT_ID"]
                 lines += [bad, f"QA_INFISICAL_CLIENT_SECRET='{CLIENT_SECRET}'"]
@@ -484,10 +484,31 @@ class QaRun(WrapperCase):
                 self.h.reset_calls()
                 res = self.h.run("qa-run", str(self.h.probe), str(self.h.tmp / "probe.json"))
                 self.assertNotEqual(res.returncode, 0, label)
-                self.assertIn("unsupported syntax in the QA credential file (line 5", res.stderr)
+                self.assertIn(f"unsupported syntax in the QA credential file (line 5: {reason})", res.stderr)
                 self.assertNotIn("zq9mk", res.stdout + res.stderr, label)
                 self.assertEqual(self.h.calls(), [], label)
                 self.assert_no_secret_leak(res.stdout, res.stderr)
+
+    def test_unquoted_literal_set_and_export_tab_are_read_as_sourced(self):
+        literal = "Az09._/:@%+,=-x"
+        self.h.envfile.write_text(
+            "export\tQA_INFISICAL_HOST=https://infisical.example\n"
+            f"QA_INFISICAL_PROJECT_ID={literal}\t# project\n"
+            "QA_INFISICAL_ENV=dev\n"
+            "QA_INFISICAL_PATH=/qa\n"
+            "QA_INFISICAL_CLIENT_ID=client-id-abc\n"
+            f"QA_INFISICAL_CLIENT_SECRET={CLIENT_SECRET}\n"
+        )
+        sourced = subprocess.run(
+            ["/bin/bash", "-c", '. "$1"; printf "%s %s" "$QA_INFISICAL_HOST" "$QA_INFISICAL_PROJECT_ID"', "_",
+             str(self.h.envfile)],
+            capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"}, check=True)
+        self.assertEqual(sourced.stdout, f"https://infisical.example {literal}")
+        res, _ = self.run_probe()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        calls = [c for c in self.h.calls() if c[0] == "infisical"]
+        self.assertIn("--domain=https://infisical.example/api", calls[0])
+        self.assertIn(f"--projectId={literal}", calls[1])
 
     def test_single_quoted_value_is_literal_as_when_sourced(self):
         literal = 'p$1\\x`y"z#w'
@@ -519,9 +540,18 @@ class QaRun(WrapperCase):
         return subprocess.run(["/usr/bin/env", "-i", "/bin/bash", "-p", str(driver)],
                               capture_output=True, text=True, timeout=30)
 
+    def test_environ_entry_without_nul_fails_closed(self):
+        partial = self.h.tmp / "partial-environ"
+        partial.write_text("X=1")
+        res = self._source_lib_with_environ(partial)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("cannot read /proc/", res.stderr)
+        self.assertNotIn("reached-after-guard", res.stdout)
+
     def test_unreadable_environ_fails_closed(self):
         res = self._source_lib_with_environ(self.h.tmp / "no-such-environ")
         self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertEqual(res.stderr.strip().splitlines(), [res.stderr.strip()], "only the wrapper's own message")
         self.assertIn("cannot read /proc/", res.stderr)
         self.assertNotIn("reached-after-guard", res.stdout)
 

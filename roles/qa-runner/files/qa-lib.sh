@@ -13,17 +13,25 @@
 # every child. The initial environment of this process is fixed at exec, so an
 # empty /proc/$$/environ cannot be faked by the caller; no secret exists yet.
 # (A /proc file reports size 0, so test for a first entry, not with -s.)
-# The read itself decides: 0 is a first entry (re-exec), 1 is an empty
-# environment, and an environ that cannot be opened leaves QA__rc at 2, which
-# fails closed because it cannot prove the environment is empty.
-QA__rc=2
-{ IFS= read -r -d '' QA__name; QA__rc=$?; } < "/proc/$$/environ" 2>/dev/null
+# The read itself decides: 0 is a first entry (re-exec); 1 with nothing read
+# is an empty environment; 1 with data read (an entry with no NUL) and an
+# environ that cannot be opened (QA__rc stays 2) fail closed, because neither
+# proves the environment is empty. Bash's read also returns 1 for a read(2)
+# error with nothing read, which it cannot tell from EOF; the exported-variable
+# clear below still runs in that case.
+QA__rc=2 QA__name=
+{ IFS= read -r -d '' QA__name; QA__rc=$?; } 2>/dev/null < "/proc/$$/environ"
 case "$QA__rc" in
   0)
     exec /usr/bin/env -i /bin/bash -p -- "$0" "$@"
     exit 1
     ;;
-  1) ;;
+  1)
+    if [ -n "$QA__name" ]; then
+      printf '%s: cannot read /proc/%s/environ\n' "${0##*/}" "$$" >&2
+      exit 1
+    fi
+    ;;
   *)
     printf '%s: cannot read /proc/%s/environ\n' "${0##*/}" "$$" >&2
     exit 1
