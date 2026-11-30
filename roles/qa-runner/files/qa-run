@@ -17,19 +17,5 @@ qa_clean_env
 [ "$#" -ge 1 ] && [ -n "$1" ] || qa_die "usage: qa-run <probe> [args]"
 
 qa_fetch
-exported=0
-while IFS= read -r -d '' key; do
-  IFS= read -r -d '' value || qa_die "unexpected Infisical response"
-  qa_is_listed_key "$key" || continue
-  export "$key=$value"
-  exported=$((exported + 1))
-done < <(printf '%s' "$QA_JSON" | "$QA_JQ" -j '.[] | .secretKey, "\u0000", .secretValue, "\u0000"')
-wait "$!" || qa_die "unexpected Infisical response"
-QA_JSON="" value=""
-[ "$exported" -gt 0 ] || qa_die "no listed QA key was found"
-
-export HOME="$QA_HOME" USER="$QA_USER" LOGNAME="$QA_USER" SHELL=/bin/bash \
-  PATH=/usr/local/bin:/usr/bin:/bin PLAYWRIGHT_BROWSERS_PATH="$QA_PLAYWRIGHT_BROWSERS_PATH"
-umask 022
-exec "$QA_SETPRIV" --reuid="$QA_USER" --regid="$QA_USER" --init-groups --no-new-privs \
-  --inh-caps=-all --bounding-set=-all -- /usr/bin/env --chdir="$caller_dir" -- "$@"
+qa_export_listed
+qa_exec_as_qa "$caller_dir" "$@"

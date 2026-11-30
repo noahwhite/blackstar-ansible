@@ -8,6 +8,25 @@
 # only through pipes and bash builtins, so no secret is ever on a command line
 # (any user can read argv through ps or /proc/<pid>/cmdline) or printed.
 
+# Start over from an empty environment: bash -p ignores imported functions
+# (BASH_FUNC_*) but still hands them, and anything else it did not import, to
+# every child. The initial environment of this process is fixed at exec, so an
+# empty /proc/$$/environ cannot be faked by the caller; no secret exists yet.
+# (A /proc file reports size 0, so test for a first entry, not with -s.)
+if IFS= read -r -d '' QA__name < "/proc/$$/environ"; then
+  exec /usr/bin/env -i /bin/bash -p -- "$0" "$@"
+  exit 1
+fi
+
+# Drop every inherited variable first, before this file assigns anything: a
+# variable the caller exported keeps its export flag when reassigned, so
+# clearing after the assignments below would wipe them instead. No local name
+# is used, so nothing the caller exported (IFS included) survives in a shadow.
+while IFS= read -r QA__name; do
+  unset -v "$QA__name" 2>/dev/null # readonly ones (SHELLOPTS) stay, -p ignores them
+done < <(compgen -e)
+unset -v QA__name
+
 QA_ENV_FILE=/etc/officina-qa/infisical.env
 QA_INFISICAL=/usr/bin/infisical
 QA_SETPRIV=/usr/bin/setpriv
@@ -25,13 +44,9 @@ qa_die() {
   exit 1
 }
 
-# Drop every inherited variable and start from a fixed environment, so nothing
-# the caller sets (sudo resets the environment anyway) can steer a wrapper.
+# Start from a fixed environment and directory (the inherited environment is
+# already gone, see above), so nothing the caller sets can steer a wrapper.
 qa_clean_env() {
-  local IFS=$'\n' v
-  for v in $(compgen -e); do
-    unset "$v"
-  done
   # /usr/local/bin holds role-installed tools (linear); every PATH directory is root-owned.
   export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8
   umask 077
@@ -47,14 +62,37 @@ qa_is_listed_key() {
 }
 
 # Read the bootstrap credential file as data (never sourced) into shell-local
-# variables, then log in. Sets QA_TOKEN (not exported).
+# variables, then log in. Sets QA_TOKEN (not exported). Accepts the shell
+# assignment forms the canary's sourcing accepts: blank and comment lines,
+# leading whitespace, an `export ` prefix, single- or double-quoted values, and
+# a trailing comment after an unquoted or quoted value.
 qa_login() {
-  local line key value host="" cid="" csec=""
+  local line key value quote host="" cid="" csec=""
   [ -r "$QA_ENV_FILE" ] || qa_die "cannot read the QA credential file"
   QA_PROJECT="" QA_ENVIRONMENT="" QA_FOLDER=""
   while IFS= read -r line || [ -n "$line" ]; do
+    line=${line#"${line%%[![:space:]]*}"}
+    case "$line" in '' | '#'*) continue ;; esac
+    case "$line" in
+      export[[:space:]]*)
+        line=${line#export}
+        line=${line#"${line%%[![:space:]]*}"}
+        ;;
+    esac
+    case "$line" in *=*) ;; *) continue ;; esac
     key=${line%%=*}
     value=${line#*=}
+    case "$value" in
+      \"* | \'*)
+        quote=${value:0:1}
+        value=${value:1}
+        value=${value%%"$quote"*}
+        ;;
+      *)
+        value=${value%%[[:space:]]#*}
+        value=${value%"${value##*[![:space:]]}"}
+        ;;
+    esac
     case "$key" in
       QA_INFISICAL_HOST) host=$value ;;
       QA_INFISICAL_PROJECT_ID) QA_PROJECT=$value ;;
@@ -64,6 +102,7 @@ qa_login() {
       QA_INFISICAL_CLIENT_SECRET) csec=$value ;;
     esac
   done < "$QA_ENV_FILE"
+  line="" value=""
   [ -n "$host" ] && [ -n "$QA_PROJECT" ] && [ -n "$QA_ENVIRONMENT" ] && [ -n "$QA_FOLDER" ] \
     && [ -n "$cid" ] && [ -n "$csec" ] || qa_die "the QA credential file is incomplete"
   QA_DOMAIN="$host/api"
@@ -82,16 +121,49 @@ qa_fetch() {
     || qa_die "reading the QA secrets failed"
   QA_TOKEN=""
   # Validate the whole response once, so no later reader can stop partway or read a null as a value.
-  # Keys must be non-empty and unique, so every wrapper sees the same value for a key.
-  printf '%s' "$QA_JSON" | "$QA_JQ" -e 'type == "array" and all(.[]; type == "object"
+  # Slurped: exactly one JSON document, an array whose keys are non-empty, unique and NUL-free
+  # strings and whose values are NUL-free strings, so every wrapper sees the same value for a key.
+  printf '%s' "$QA_JSON" | "$QA_JQ" -se 'length == 1 and (.[0] | type == "array" and all(.[]; type == "object"
       and (.secretKey | type) == "string" and (.secretValue | type) == "string"
       and (.secretKey | length > 0)
       and (.secretKey | contains("\u0000") | not) and (.secretValue | contains("\u0000") | not))
-      and ((map(.secretKey) | unique | length) == length)' \
+      and ((map(.secretKey) | unique | length) == length))' \
     >/dev/null 2>&1 || qa_die "unexpected Infisical response"
 }
 
 # Print the /qa key names, sorted, one per line.
 qa_names() {
   printf '%s' "$QA_JSON" | "$QA_JQ" -r '.[].secretKey' | LC_ALL=C sort
+}
+
+# Export each listed key present in QA_JSON, and nothing else from it; then
+# clear QA_JSON. Fails when no listed key is present.
+qa_export_listed() {
+  local key value exported=0
+  while IFS= read -r -d '' key; do
+    IFS= read -r -d '' value || qa_die "unexpected Infisical response"
+    qa_is_listed_key "$key" || continue
+    export "$key=$value"
+    exported=$((exported + 1))
+  done < <(printf '%s' "$QA_JSON" | "$QA_JQ" -j '.[] | .secretKey, "\u0000", .secretValue, "\u0000"')
+  wait "$!" || qa_die "unexpected Infisical response"
+  QA_JSON="" value=""
+  [ "$exported" -gt 0 ] || qa_die "no listed QA key was found"
+}
+
+# qa_exec_as_qa <dir> <command> [args]: drop to qa (no new privileges, no
+# capabilities) and run the command in <dir> with qa's identity variables.
+# Root never changes into <dir>: bash, already running as qa, does, so a path
+# qa swapped for a symlink gains it nothing. The command is exec'd by name, so
+# an argument containing "=" is never read as an assignment.
+qa_exec_as_qa() {
+  local dir=$1
+  shift
+  export HOME="$QA_HOME" USER="$QA_USER" LOGNAME="$QA_USER" SHELL=/bin/bash \
+    PATH=/usr/local/bin:/usr/bin:/bin PLAYWRIGHT_BROWSERS_PATH="$QA_PLAYWRIGHT_BROWSERS_PATH"
+  umask 022
+  # shellcheck disable=SC2016 # expanded by the inner bash, as qa
+  exec "$QA_SETPRIV" --reuid="$QA_USER" --regid="$QA_USER" --init-groups --no-new-privs \
+    --inh-caps=-all --bounding-set=-all -- /bin/bash --noprofile --norc -c 'cd -- "$1" || exit 1; shift; exec -- "$@"' \
+    qa-exec "$dir" "$@"
 }

@@ -13,23 +13,30 @@
 # inherit the pattern.
 set -uo pipefail
 
-: "${QA_INFISICAL_ENV_FILE:=/etc/officina-qa/infisical.env}"
-set -a; . "$QA_INFISICAL_ENV_FILE"; set +a
-
 # Response bodies live in a private dir, removed on exit.
 W=$(mktemp -d) || { echo "QA CANARY: mktemp failed" >&2; exit 1; }
 trap 'rm -rf "$W"' EXIT
 
-export INFISICAL_API_URL="$QA_INFISICAL_HOST/api"
-export INFISICAL_TOKEN
-INFISICAL_TOKEN=$(INFISICAL_UNIVERSAL_AUTH_CLIENT_ID="$QA_INFISICAL_CLIENT_ID" \
-  INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET="$QA_INFISICAL_CLIENT_SECRET" \
-  infisical login --method=universal-auth --plain --silent 2>/dev/null)
-unset QA_INFISICAL_CLIENT_SECRET
-g() {
-  infisical secrets get "$1" --projectId="$QA_INFISICAL_PROJECT_ID" \
-    --env="$QA_INFISICAL_ENV" --path="$QA_INFISICAL_PATH" --plain --silent 2>/dev/null
-}
+if [ "${QA_CANARY_SECRETS_FROM_ENV:-}" = 1 ]; then
+  # Started by the qa-canary wrapper (OFF-1698): root already fetched the listed
+  # /qa keys and dropped to qa, so they are in the environment and no Infisical
+  # session exists here. printenv takes the key name only, never a value.
+  g() { printenv "$1"; }
+else
+  : "${QA_INFISICAL_ENV_FILE:=/etc/officina-qa/infisical.env}"
+  set -a; . "$QA_INFISICAL_ENV_FILE"; set +a
+
+  export INFISICAL_API_URL="$QA_INFISICAL_HOST/api"
+  export INFISICAL_TOKEN
+  INFISICAL_TOKEN=$(INFISICAL_UNIVERSAL_AUTH_CLIENT_ID="$QA_INFISICAL_CLIENT_ID" \
+    INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET="$QA_INFISICAL_CLIENT_SECRET" \
+    infisical login --method=universal-auth --plain --silent 2>/dev/null)
+  unset QA_INFISICAL_CLIENT_SECRET
+  g() {
+    infisical secrets get "$1" --projectId="$QA_INFISICAL_PROJECT_ID" \
+      --env="$QA_INFISICAL_ENV" --path="$QA_INFISICAL_PATH" --plain --silent 2>/dev/null
+  }
+fi
 bearer() { printf 'Authorization: Bearer %s\n' "$1"; }
 
 echo "QA CANARY $(date -u +%FT%TZ)  egress=$(curl -s https://api.ipify.org)"
