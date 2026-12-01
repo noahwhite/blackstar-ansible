@@ -13,10 +13,12 @@
       - qa_user == 'qa'
       - qa_workdir == '/opt/qa'
       - qa_playwright_cache == '/opt/ms-playwright'
+      - qa_playwright_browser == 'chromium'
     fail_msg: >-
       qa_user, qa_workdir and qa_playwright_cache are fixed at qa, /opt/qa and
       /opt/ms-playwright: roles/qa-runner/files/qa-lib.sh and
       sudoers-officina-qa carry them literally, so change those files with them.
+      qa_playwright_browser is fixed at chromium, which the launch checks drive.
     quiet: true
 
 - name: Install base apt prerequisites

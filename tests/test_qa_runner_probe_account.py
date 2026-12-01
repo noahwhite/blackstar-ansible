@@ -809,6 +809,20 @@ class RoleTasks(unittest.TestCase):
         self.assertNotIn("creates", install["ansible.builtin.command"])
         self.assertEqual(install["when"], "qa_playwright_launch.rc != 0")
 
+    def test_launch_probe_exits_non_zero_only_when_the_launch_fails(self):
+        """Both the install trigger and the qa converge gate read the probe's exit status."""
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node is required for this test")
+        script = self.task("Check that Chromium launches from the Playwright browser cache")["ansible.builtin.command"]["argv"][2]
+        for launch, rc in (("Promise.resolve({ close: () => Promise.resolve() })", 0),
+                           ("Promise.reject(new Error('no browser'))", 1)):
+            with self.subTest(rc=rc), tempfile.TemporaryDirectory() as tmp:
+                mod = pathlib.Path(tmp, "node_modules", "@playwright", "test")
+                mod.mkdir(parents=True)
+                (mod / "index.js").write_text(f"exports.chromium = {{ launch: () => {launch} }};\n")
+                res = subprocess.run([node, "-e", script], cwd=tmp, capture_output=True, text=True, timeout=60)
+                self.assertEqual(res.returncode, rc, res.stderr)
+
     def test_converge_fails_when_chromium_cannot_launch_as_qa(self):
         names = [t.get("name") for t in self.tasks]
         task = self.task("Verify that Chromium launches as qa")
@@ -848,6 +862,9 @@ class RoleTasks(unittest.TestCase):
             with self.subTest(var=var):
                 self.assertIn(f"{var} == '{literal}'", that)
                 self.assertEqual(self.defaults[var], literal)
+        # The launch probes drive chromium, so the installed browser must be chromium too.
+        self.assertIn("qa_playwright_browser == 'chromium'", that)
+        self.assertEqual(self.defaults["qa_playwright_browser"], "chromium")
         self.assertRegex(lib, r"(?m)^QA_USER=qa$")
         self.assertRegex(lib, r"(?m)^QA_CANARY=/opt/qa/canary\.sh$")
         self.assertIn("Defaults:qa ", sudoers)
