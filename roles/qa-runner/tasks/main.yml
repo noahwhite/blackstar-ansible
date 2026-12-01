@@ -13,10 +13,15 @@
       - qa_user == 'qa'
       - qa_workdir == '/opt/qa'
       - qa_playwright_cache == '/opt/ms-playwright'
+      - qa_playwright_browser == 'chromium'
+      - qa_playwright_version is match('^[0-9]+[.][0-9]+[.][0-9]+\\Z')
     fail_msg: >-
       qa_user, qa_workdir and qa_playwright_cache are fixed at qa, /opt/qa and
       /opt/ms-playwright: roles/qa-runner/files/qa-lib.sh and
       sudoers-officina-qa carry them literally, so change those files with them.
+      qa_playwright_browser is fixed at chromium, which the launch checks drive.
+      qa_playwright_version is an exact version (x.y.z), so a re-converge never
+      reinstalls Playwright.
     quiet: true
 
 - name: Install base apt prerequisites
@@ -84,19 +89,65 @@
     chdir: "{{ qa_workdir }}"
     creates: "{{ qa_workdir }}/package.json"
 
-- name: Install @playwright/test in the QA workdir
+- name: Install @playwright/test in the QA workdir at {{ qa_playwright_version }}
   community.general.npm:
     name: "@playwright/test"
+    version: "{{ qa_playwright_version }}"
     path: "{{ qa_workdir }}"
     state: present
 
-- name: Install the Playwright browser and its OS dependencies
+# The browser build follows the installed Playwright: when the check below
+# fails (a fresh box, a qa_playwright_version change whose build is not there
+# yet, or a damaged build), reinstall it. The check launches both Chromium
+# builds `playwright install chromium` puts in the cache: the headless shell
+# (the default launch) and full Chromium (channel chromium).
+# Retention: the installer deletes every build that no Playwright registered in
+# the cache's .links uses any more. It runs only when the check fails, so an
+# older build left beside a working one stays until the next install.
+- name: Check that Chromium launches from the Playwright browser cache
   ansible.builtin.command:
-    cmd: "npx --yes playwright install --with-deps {{ qa_playwright_browser }}"
+    argv:
+      - node
+      - -e
+      - &qa_playwright_launch_script |-
+        const { chromium } = require('@playwright/test');
+        (async () => {
+          for (const options of [{}, { channel: 'chromium' }]) {
+            const browser = await chromium.launch(options);
+            let failed = true;
+            try {
+              await browser.newPage();
+              failed = false;
+            } finally {
+              // A close error is reported only when it is the first failure.
+              await browser.close().catch((e) => { if (!failed) throw e; });
+            }
+          }
+        })().catch((e) => { console.error(e.message); process.exit(1); });
     chdir: "{{ qa_workdir }}"
-    creates: "{{ qa_playwright_cache }}"
   environment:
     PLAYWRIGHT_BROWSERS_PATH: "{{ qa_playwright_cache }}"
+  register: qa_playwright_launch
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# The workdir's own Playwright binary, never npx --yes, which would fetch an
+# unpinned Playwright from npm if the local one were missing. --force, so a
+# damaged build whose INSTALLATION_COMPLETE marker survived is re-extracted.
+- name: Install the Playwright browser and its OS dependencies
+  ansible.builtin.command:
+    argv:
+      - "{{ qa_workdir }}/node_modules/.bin/playwright"
+      - install
+      - --force
+      - --with-deps
+      - "{{ qa_playwright_browser }}"
+    chdir: "{{ qa_workdir }}"
+  environment:
+    PLAYWRIGHT_BROWSERS_PATH: "{{ qa_playwright_cache }}"
+  when: qa_playwright_launch.rc != 0
+  changed_when: true
 
 # Recursive with symbolic X, so a browser unpacked under a tight root umask is
 # still traversable and executable by qa, and nothing in it is writable by qa.
@@ -110,6 +161,24 @@
     owner: root
     group: root
     mode: "u=rwX,go=rX"
+
+# Root login shells get the same cache qa-run gives probes, so a root shell in
+# /opt/qa launches the managed build rather than one under /root/.cache.
+- name: Export the Playwright browser cache to login shells
+  ansible.builtin.copy:
+    content: "export PLAYWRIGHT_BROWSERS_PATH={{ qa_playwright_cache }}\n"
+    dest: /etc/profile.d/playwright.sh
+    owner: root
+    group: root
+    mode: "0644"
+
+# Playwright's default cache for root, left by installs that predate the shared
+# cache. A non-login root command (ssh host 'cmd') reads no profile.d, so it
+# must set PLAYWRIGHT_BROWSERS_PATH itself or run through a login shell.
+- name: Remove root's default Playwright browser cache
+  ansible.builtin.file:
+    path: /root/.cache/ms-playwright
+    state: absent
 
 # --- Infisical CLI ----------------------------------------------------------
 # The box pulls QA credentials from self-hosted Infisical over the tailnet
@@ -324,6 +393,42 @@
     mode: "0440"
     validate: visudo -cf %s
 
+# Fail the converge, not a later QA run, when qa cannot launch the browser.
+# The same drop qa-run makes (qa_exec_as_qa in qa-lib.sh): its environment,
+# setpriv with no new privileges and no capabilities, and the change into the
+# directory made as qa.
+- name: Verify that Chromium launches as qa
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/env
+      - -i
+      - HOME=/home/{{ qa_user }}
+      - USER={{ qa_user }}
+      - LOGNAME={{ qa_user }}
+      - SHELL=/bin/bash
+      - LANG=C.UTF-8
+      - PATH=/usr/local/bin:/usr/bin:/bin
+      - PLAYWRIGHT_BROWSERS_PATH={{ qa_playwright_cache }}
+      - /usr/bin/setpriv
+      - --reuid={{ qa_user }}
+      - --regid={{ qa_user }}
+      - --init-groups
+      - --no-new-privs
+      - --inh-caps=-all
+      - --bounding-set=-all
+      - --
+      - /bin/bash
+      - --noprofile
+      - --norc
+      - -c
+      - 'cd -- "$1" || exit 1; shift; exec -- "$@"'
+      - qa-exec
+      - "{{ qa_workdir }}"
+      - node
+      - -e
+      - *qa_playwright_launch_script
+  changed_when: false
+
 - name: Record the provisioned tool versions
   ansible.builtin.shell:
     cmd: >-
@@ -331,7 +436,7 @@
       { echo "node:      $(node --version)";
         echo "claude:    $(claude --version 2>/dev/null | head -1)";
         echo "opencode:  $(opencode --version 2>/dev/null | head -1)";
-        echo "playwright:$(cd {{ qa_workdir }} && npx --yes playwright --version 2>/dev/null)";
+        echo "playwright:$({{ qa_workdir }}/node_modules/.bin/playwright --version 2>/dev/null)";
         echo "infisical: $(infisical --version 2>/dev/null | head -1)";
         echo "gh:        $(gh --version 2>/dev/null | head -1)";
         echo "linear:    $(linear --version 2>/dev/null | head -1)"; }
