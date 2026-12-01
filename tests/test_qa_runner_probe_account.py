@@ -820,40 +820,66 @@ class RoleTasks(unittest.TestCase):
 
     def test_launch_probe_exits_non_zero_when_any_installed_build_fails(self):
         """The install trigger and the qa converge gate read the probe's exit status: the headless shell, full
-        Chromium (channel chromium) and ffmpeg (video recording) must all work, and the browsers must close."""
+        Chromium (channel chromium) and ffmpeg (a non-empty recorded video) must all work; every launched browser
+        is closed, whatever fails."""
         node = shutil.which("node")
         self.assertIsNotNone(node, "node is required for this test")
         script = self.task("Check that Chromium launches from the Playwright browser cache")["ansible.builtin.command"]["argv"][2]
-        ok = "() => Promise.resolve()"
-        fail = "() => Promise.reject(new Error('broken'))"
+        # Each case overrides one behaviour of a stub where everything works. `video` is what ffmpeg leaves
+        # behind: "frame" a non-empty file, "empty" a zero-byte one, "none" no file (ffmpeg crashed or exited).
         cases = {
-            "every build works": ("{}", ok, ok, ok, 0),
-            "headless shell missing": ("{ undefined: true }", ok, ok, ok, 1),
-            "full chromium missing": ("{ chromium: true }", ok, ok, ok, 1),
-            "ffmpeg missing": ("{}", fail, ok, ok, 1),
-            "context close fails": ("{}", ok, fail, ok, 1),
-            "browser close fails": ("{}", ok, ok, fail, 1),
+            "every build works": ({}, 0),
+            "headless shell missing": ({"missing": "undefined"}, 1),
+            "full chromium missing": ({"missing": "chromium"}, 1),
+            "ffmpeg missing": ({"fail": "newPage"}, 1),
+            "ffmpeg writes nothing": ({"video": "none"}, 1),
+            "ffmpeg writes an empty video": ({"video": "empty"}, 1),
+            "page cannot render": ({"fail": "setContent"}, 1),
+            "context close fails": ({"fail": "contextClose"}, 1),
+            "browser close fails": ({"fail": "browserClose"}, 1),
         }
-        for case, (missing, new_page, context_close, browser_close, rc) in cases.items():
-            stub = (
-                f"const missing = {missing};\n"
-                "exports.chromium = { launch: (o) => {\n"
-                "  if (missing[String(o.channel)]) return Promise.reject(new Error('no browser'));\n"
-                "  return Promise.resolve({\n"
-                "    newContext: (c) => (c.recordVideo && c.recordVideo.dir ? Promise.resolve({\n"
-                f"      newPage: {new_page}, close: {context_close} }}) : Promise.reject(new Error('no video dir'))),\n"
-                f"    close: {browser_close} }});\n"
-                "} };\n"
-            )
+        stub = (
+            "const fs = require('fs'), path = require('path');\n"
+            "const cfg = JSON.parse(process.env.STUB);\n"
+            "const step = (n, v) => (cfg.fail === n ? Promise.reject(new Error(n)) : Promise.resolve(v));\n"
+            "let launched = 0;\n"
+            "exports.chromium = { launch: (o) => {\n"
+            "  if (cfg.missing === String(o.channel)) return Promise.reject(new Error('no browser'));\n"
+            "  launched += 1;\n"
+            "  fs.appendFileSync(process.env.LOG, 'launch\\n');\n"
+            "  return Promise.resolve({\n"
+            "    newContext: (c) => {\n"
+            "      if (!(c.recordVideo && c.recordVideo.dir)) return Promise.reject(new Error('no video dir'));\n"
+            "      const file = path.join(c.recordVideo.dir, `page${launched}.webm`);\n"
+            "      if (cfg.video === undefined) fs.writeFileSync(file, 'frame');\n"
+            "      if (cfg.video === 'empty') fs.writeFileSync(file, '');\n"
+            "      const page = { setContent: () => step('setContent'), video: () => ({ path: () => Promise.resolve(file) }) };\n"
+            "      return Promise.resolve({ newPage: () => step('newPage', page), close: () => step('contextClose') });\n"
+            "    },\n"
+            "    close: () => { fs.appendFileSync(process.env.LOG, 'close\\n'); return step('browserClose'); },\n"
+            "  });\n"
+            "} };\n"
+        )
+        for case, (cfg, rc) in cases.items():
             with self.subTest(case), tempfile.TemporaryDirectory() as tmp:
                 mod = pathlib.Path(tmp, "node_modules", "@playwright", "test")
                 mod.mkdir(parents=True)
                 (mod / "index.js").write_text(stub)
-                env = dict(os.environ, TMPDIR=tmp)
+                log = pathlib.Path(tmp, "calls.log")
+                log.write_text("")
+                env = dict(os.environ, TMPDIR=tmp, STUB=json.dumps(cfg), LOG=str(log))
                 res = subprocess.run([node, "-e", script], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(res.returncode, rc, res.stderr)
+                calls = log.read_text().split()
+                self.assertEqual(calls.count("launch"), calls.count("close"), calls)
+                if rc == 0:
+                    self.assertEqual(calls.count("launch"), 2)
                 # The video directory is removed whatever the outcome.
                 self.assertEqual(list(pathlib.Path(tmp).glob("qa-playwright-*")), [])
+
+    def test_no_task_fetches_playwright_through_npx(self):
+        """npx --yes would fetch an unpinned Playwright from npm when the workdir's binary is missing."""
+        self.assertNotIn("npx", json.dumps(self.tasks))
 
     def test_converge_fails_when_chromium_cannot_launch_as_qa(self):
         """The gate runs the probe through the same drop qa-run makes, so it passes only if a probe would."""
@@ -869,8 +895,8 @@ class RoleTasks(unittest.TestCase):
         # The setpriv flags and the as-qa change of directory are qa_exec_as_qa's own.
         lib = LIB.read_text()
         flags = argv[setpriv + 1:argv.index("--", setpriv)]
-        self.assertIn(" ".join(flags).replace("{{ qa_user }}", '"$QA_USER"'),
-                      re.sub(r"\s*\\\n\s*", " ", lib))
+        lib_flags = re.search(r'exec "\$QA_SETPRIV" (.*?) -- /bin/bash', re.sub(r"\s*\\\n\s*", " ", lib)).group(1)
+        self.assertEqual([f.replace("{{ qa_user }}", '"$QA_USER"') for f in flags], lib_flags.split())
         inner = argv[argv.index("--", setpriv) + 1:]
         self.assertEqual(inner[:5], ["/bin/bash", "--noprofile", "--norc", "-c", 'cd -- "$1" || exit 1; shift; exec -- "$@"'])
         self.assertIn(f"-c '{inner[4]}'", lib)
@@ -912,7 +938,8 @@ class RoleTasks(unittest.TestCase):
         self.assertIn("qa_playwright_browser == 'chromium'", that)
         self.assertEqual(self.defaults["qa_playwright_browser"], "chromium")
         # An inexact version would never match the npm module's check and reinstall on every converge.
-        self.assertIn(r"qa_playwright_version is match('^[0-9]+\.[0-9]+\.[0-9]+$')", that)
+        # \Z, not $: a trailing newline must not pass.
+        self.assertIn(r"qa_playwright_version is match('^[0-9]+[.][0-9]+[.][0-9]+\Z')", that)
         self.assertRegex(lib, r"(?m)^QA_USER=qa$")
         self.assertRegex(lib, r"(?m)^QA_CANARY=/opt/qa/canary\.sh$")
         self.assertIn("Defaults:qa ", sudoers)
