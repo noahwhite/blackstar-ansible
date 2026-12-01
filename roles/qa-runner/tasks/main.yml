@@ -14,11 +14,14 @@
       - qa_workdir == '/opt/qa'
       - qa_playwright_cache == '/opt/ms-playwright'
       - qa_playwright_browser == 'chromium'
+      - qa_playwright_version is match('^[0-9]+\.[0-9]+\.[0-9]+$')
     fail_msg: >-
       qa_user, qa_workdir and qa_playwright_cache are fixed at qa, /opt/qa and
       /opt/ms-playwright: roles/qa-runner/files/qa-lib.sh and
       sudoers-officina-qa carry them literally, so change those files with them.
       qa_playwright_browser is fixed at chromium, which the launch checks drive.
+      qa_playwright_version is an exact version (x.y.z), so a re-converge never
+      reinstalls Playwright.
     quiet: true
 
 - name: Install base apt prerequisites
@@ -93,28 +96,57 @@
     path: "{{ qa_workdir }}"
     state: present
 
-# The browser build follows the installed Playwright: when Chromium does not
-# launch from the cache (a fresh box, or a qa_playwright_version change whose
-# build is not there yet), install it. The installer also deletes the builds no
-# installed Playwright uses any more, so the cache holds one version.
+# The browser build follows the installed Playwright: when the check below
+# fails (a fresh box, a qa_playwright_version change whose build is not there
+# yet, or a damaged build), reinstall it. The check exercises every build
+# `playwright install chromium` puts in the cache: the headless shell (the
+# default launch), full Chromium (channel chromium) and ffmpeg (video).
+# Retention: the installer deletes every build that no Playwright registered in
+# the cache's .links uses any more. It runs only when the check fails, so an
+# older build left beside a working one stays until the next install.
 - name: Check that Chromium launches from the Playwright browser cache
   ansible.builtin.command:
     argv:
       - node
       - -e
-      - &qa_playwright_launch_script >-
+      - &qa_playwright_launch_script |-
         const { chromium } = require('@playwright/test');
-        chromium.launch().then((b) => b.close()).catch((e) => { console.error(e.message); process.exit(1); });
+        const fs = require('fs');
+        const os = require('os');
+        const path = require('path');
+        (async () => {
+          const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-playwright-'));
+          try {
+            for (const options of [{}, { channel: 'chromium' }]) {
+              const browser = await chromium.launch(options);
+              const context = await browser.newContext({ recordVideo: { dir } });
+              await context.newPage();
+              await context.close();
+              await browser.close();
+            }
+          } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+          }
+        })().catch((e) => { console.error(e.message); process.exit(1); });
     chdir: "{{ qa_workdir }}"
   environment:
     PLAYWRIGHT_BROWSERS_PATH: "{{ qa_playwright_cache }}"
   register: qa_playwright_launch
   changed_when: false
   failed_when: false
+  check_mode: false
 
+# The workdir's own Playwright binary, never npx --yes, which would fetch an
+# unpinned Playwright from npm if the local one were missing. --force, so a
+# damaged build whose INSTALLATION_COMPLETE marker survived is re-extracted.
 - name: Install the Playwright browser and its OS dependencies
   ansible.builtin.command:
-    cmd: "npx --yes playwright install --with-deps {{ qa_playwright_browser }}"
+    argv:
+      - "{{ qa_workdir }}/node_modules/.bin/playwright"
+      - install
+      - --force
+      - --with-deps
+      - "{{ qa_playwright_browser }}"
     chdir: "{{ qa_workdir }}"
   environment:
     PLAYWRIGHT_BROWSERS_PATH: "{{ qa_playwright_cache }}"
@@ -145,7 +177,8 @@
     mode: "0644"
 
 # Playwright's default cache for root, left by installs that predate the shared
-# cache; nothing reads it once login shells export the shared one.
+# cache. A non-login root command (ssh host 'cmd') reads no profile.d, so it
+# must set PLAYWRIGHT_BROWSERS_PATH itself or run through a login shell.
 - name: Remove root's default Playwright browser cache
   ansible.builtin.file:
     path: /root/.cache/ms-playwright
@@ -364,24 +397,40 @@
     mode: "0440"
     validate: visudo -cf %s
 
-# Fail the converge, not a later QA run, when qa cannot launch the browser:
-# the probe environment qa-run gives (env -i, qa's HOME, the shared cache).
+# Fail the converge, not a later QA run, when qa cannot launch the browser.
+# The same drop qa-run makes (qa_exec_as_qa in qa-lib.sh): its environment,
+# setpriv with no new privileges and no capabilities, and the change into the
+# directory made as qa.
 - name: Verify that Chromium launches as qa
   ansible.builtin.command:
     argv:
-      - runuser
-      - -u
-      - "{{ qa_user }}"
-      - --
       - /usr/bin/env
       - -i
-      - PATH=/usr/local/bin:/usr/bin:/bin
       - HOME=/home/{{ qa_user }}
+      - USER={{ qa_user }}
+      - LOGNAME={{ qa_user }}
+      - SHELL=/bin/bash
+      - LANG=C.UTF-8
+      - PATH=/usr/local/bin:/usr/bin:/bin
       - PLAYWRIGHT_BROWSERS_PATH={{ qa_playwright_cache }}
+      - /usr/bin/setpriv
+      - --reuid={{ qa_user }}
+      - --regid={{ qa_user }}
+      - --init-groups
+      - --no-new-privs
+      - --inh-caps=-all
+      - --bounding-set=-all
+      - --
+      - /bin/bash
+      - --noprofile
+      - --norc
+      - -c
+      - 'cd -- "$1" || exit 1; shift; exec -- "$@"'
+      - qa-exec
+      - "{{ qa_workdir }}"
       - node
       - -e
       - *qa_playwright_launch_script
-    chdir: "{{ qa_workdir }}"
   changed_when: false
 
 - name: Record the provisioned tool versions
@@ -391,7 +440,7 @@
       { echo "node:      $(node --version)";
         echo "claude:    $(claude --version 2>/dev/null | head -1)";
         echo "opencode:  $(opencode --version 2>/dev/null | head -1)";
-        echo "playwright:$(cd {{ qa_workdir }} && npx --yes playwright --version 2>/dev/null)";
+        echo "playwright:$({{ qa_workdir }}/node_modules/.bin/playwright --version 2>/dev/null)";
         echo "infisical: $(infisical --version 2>/dev/null | head -1)";
         echo "gh:        $(gh --version 2>/dev/null | head -1)";
         echo "linear:    $(linear --version 2>/dev/null | head -1)"; }

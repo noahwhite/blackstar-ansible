@@ -801,40 +801,86 @@ class RoleTasks(unittest.TestCase):
         cmd = check["ansible.builtin.command"]
         self.assertEqual(cmd["chdir"], "{{ qa_workdir }}")
         self.assertEqual(cmd["argv"][:2], ["node", "-e"])
-        self.assertIn("chromium.launch()", cmd["argv"][2])
+        self.assertIn("chromium.launch(options)", cmd["argv"][2])
         self.assertEqual(check["environment"]["PLAYWRIGHT_BROWSERS_PATH"], "{{ qa_playwright_cache }}")
         self.assertEqual(check["register"], "qa_playwright_launch")
         self.assertIs(check["changed_when"], False)
         self.assertIs(check["failed_when"], False)
-        self.assertNotIn("creates", install["ansible.builtin.command"])
+        # Read-only, so it also runs under --check, where the install's `when` reads its rc.
+        self.assertIs(check["check_mode"], False)
+        icmd = install["ansible.builtin.command"]
+        self.assertNotIn("creates", icmd)
+        self.assertNotIn("cmd", icmd)
+        # The pinned workdir binary (never npx --yes), --force so a damaged build is re-extracted.
+        self.assertEqual(icmd["argv"], ["{{ qa_workdir }}/node_modules/.bin/playwright", "install", "--force",
+                                        "--with-deps", "{{ qa_playwright_browser }}"])
         self.assertEqual(install["when"], "qa_playwright_launch.rc != 0")
+        # Installed builds are made readable by qa after they land.
+        self.assertLess(names.index(install["name"]), names.index("Make the Playwright browser cache readable by qa"))
 
-    def test_launch_probe_exits_non_zero_only_when_the_launch_fails(self):
-        """Both the install trigger and the qa converge gate read the probe's exit status."""
+    def test_launch_probe_exits_non_zero_when_any_installed_build_fails(self):
+        """The install trigger and the qa converge gate read the probe's exit status: the headless shell, full
+        Chromium (channel chromium) and ffmpeg (video recording) must all work, and the browsers must close."""
         node = shutil.which("node")
         self.assertIsNotNone(node, "node is required for this test")
         script = self.task("Check that Chromium launches from the Playwright browser cache")["ansible.builtin.command"]["argv"][2]
-        for launch, rc in (("Promise.resolve({ close: () => Promise.resolve() })", 0),
-                           ("Promise.reject(new Error('no browser'))", 1)):
-            with self.subTest(rc=rc), tempfile.TemporaryDirectory() as tmp:
+        ok = "() => Promise.resolve()"
+        fail = "() => Promise.reject(new Error('broken'))"
+        cases = {
+            "every build works": ("{}", ok, ok, ok, 0),
+            "headless shell missing": ("{ undefined: true }", ok, ok, ok, 1),
+            "full chromium missing": ("{ chromium: true }", ok, ok, ok, 1),
+            "ffmpeg missing": ("{}", fail, ok, ok, 1),
+            "context close fails": ("{}", ok, fail, ok, 1),
+            "browser close fails": ("{}", ok, ok, fail, 1),
+        }
+        for case, (missing, new_page, context_close, browser_close, rc) in cases.items():
+            stub = (
+                f"const missing = {missing};\n"
+                "exports.chromium = { launch: (o) => {\n"
+                "  if (missing[String(o.channel)]) return Promise.reject(new Error('no browser'));\n"
+                "  return Promise.resolve({\n"
+                "    newContext: (c) => (c.recordVideo && c.recordVideo.dir ? Promise.resolve({\n"
+                f"      newPage: {new_page}, close: {context_close} }}) : Promise.reject(new Error('no video dir'))),\n"
+                f"    close: {browser_close} }});\n"
+                "} };\n"
+            )
+            with self.subTest(case), tempfile.TemporaryDirectory() as tmp:
                 mod = pathlib.Path(tmp, "node_modules", "@playwright", "test")
                 mod.mkdir(parents=True)
-                (mod / "index.js").write_text(f"exports.chromium = {{ launch: () => {launch} }};\n")
-                res = subprocess.run([node, "-e", script], cwd=tmp, capture_output=True, text=True, timeout=60)
+                (mod / "index.js").write_text(stub)
+                env = dict(os.environ, TMPDIR=tmp)
+                res = subprocess.run([node, "-e", script], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(res.returncode, rc, res.stderr)
+                # The video directory is removed whatever the outcome.
+                self.assertEqual(list(pathlib.Path(tmp).glob("qa-playwright-*")), [])
 
     def test_converge_fails_when_chromium_cannot_launch_as_qa(self):
+        """The gate runs the probe through the same drop qa-run makes, so it passes only if a probe would."""
         names = [t.get("name") for t in self.tasks]
         task = self.task("Verify that Chromium launches as qa")
         argv = task["ansible.builtin.command"]["argv"]
-        self.assertEqual(argv[:4], ["runuser", "-u", "{{ qa_user }}", "--"])
-        self.assertEqual(argv[4:6], ["/usr/bin/env", "-i"])
-        self.assertIn("PLAYWRIGHT_BROWSERS_PATH={{ qa_playwright_cache }}", argv)
-        self.assertIn("HOME=/home/{{ qa_user }}", argv)
-        self.assertEqual(argv[-3:-1], ["node", "-e"])
-        self.assertEqual(argv[-1], self.task("Check that Chromium launches from the Playwright browser cache")
+        self.assertEqual(argv[:2], ["/usr/bin/env", "-i"])
+        setpriv = argv.index("/usr/bin/setpriv")
+        self.assertEqual(sorted(argv[2:setpriv]), sorted([
+            "HOME=/home/{{ qa_user }}", "USER={{ qa_user }}", "LOGNAME={{ qa_user }}", "SHELL=/bin/bash",
+            "LANG=C.UTF-8", "PATH=/usr/local/bin:/usr/bin:/bin", "PLAYWRIGHT_BROWSERS_PATH={{ qa_playwright_cache }}",
+        ]))
+        # The setpriv flags and the as-qa change of directory are qa_exec_as_qa's own.
+        lib = LIB.read_text()
+        flags = argv[setpriv + 1:argv.index("--", setpriv)]
+        self.assertIn(" ".join(flags).replace("{{ qa_user }}", '"$QA_USER"'),
+                      re.sub(r"\s*\\\n\s*", " ", lib))
+        inner = argv[argv.index("--", setpriv) + 1:]
+        self.assertEqual(inner[:5], ["/bin/bash", "--noprofile", "--norc", "-c", 'cd -- "$1" || exit 1; shift; exec -- "$@"'])
+        self.assertIn(f"-c '{inner[4]}'", lib)
+        self.assertEqual(inner[5:7], ["qa-exec", "{{ qa_workdir }}"])
+        self.assertEqual(inner[7:9], ["node", "-e"])
+        self.assertEqual(inner[9], self.task("Check that Chromium launches from the Playwright browser cache")
                          ["ansible.builtin.command"]["argv"][2])
-        self.assertEqual(task["ansible.builtin.command"]["chdir"], "{{ qa_workdir }}")
+        self.assertEqual(len(inner), 10)
+        # Root never changes into the workdir: qa does, inside the drop.
+        self.assertNotIn("chdir", task["ansible.builtin.command"])
         self.assertIs(task["changed_when"], False)
         for key in ("failed_when", "ignore_errors", "when"):
             self.assertNotIn(key, task)
@@ -865,6 +911,8 @@ class RoleTasks(unittest.TestCase):
         # The launch probes drive chromium, so the installed browser must be chromium too.
         self.assertIn("qa_playwright_browser == 'chromium'", that)
         self.assertEqual(self.defaults["qa_playwright_browser"], "chromium")
+        # An inexact version would never match the npm module's check and reinstall on every converge.
+        self.assertIn(r"qa_playwright_version is match('^[0-9]+\.[0-9]+\.[0-9]+$')", that)
         self.assertRegex(lib, r"(?m)^QA_USER=qa$")
         self.assertRegex(lib, r"(?m)^QA_CANARY=/opt/qa/canary\.sh$")
         self.assertIn("Defaults:qa ", sudoers)
