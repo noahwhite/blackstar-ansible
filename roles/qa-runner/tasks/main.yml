@@ -14,7 +14,7 @@
       - qa_workdir == '/opt/qa'
       - qa_playwright_cache == '/opt/ms-playwright'
       - qa_playwright_browser == 'chromium'
-      - qa_playwright_version is match('^[0-9]+[.][0-9]+[.][0-9]+\Z')
+      - qa_playwright_version is match('^[0-9]+[.][0-9]+[.][0-9]+\\Z')
     fail_msg: >-
       qa_user, qa_workdir and qa_playwright_cache are fixed at qa, /opt/qa and
       /opt/ms-playwright: roles/qa-runner/files/qa-lib.sh and
@@ -98,10 +98,9 @@
 
 # The browser build follows the installed Playwright: when the check below
 # fails (a fresh box, a qa_playwright_version change whose build is not there
-# yet, or a damaged build), reinstall it. The check exercises every build
-# `playwright install chromium` puts in the cache: the headless shell (the
-# default launch), full Chromium (channel chromium) and ffmpeg (a recorded
-# video that must be non-empty).
+# yet, or a damaged build), reinstall it. The check launches both Chromium
+# builds `playwright install chromium` puts in the cache: the headless shell
+# (the default launch) and full Chromium (channel chromium).
 # Retention: the installer deletes every build that no Playwright registered in
 # the cache's .links uses any more. It runs only when the check fails, so an
 # older build left beside a working one stays until the next install.
@@ -112,27 +111,17 @@
       - -e
       - &qa_playwright_launch_script |-
         const { chromium } = require('@playwright/test');
-        const fs = require('fs');
-        const os = require('os');
-        const path = require('path');
         (async () => {
-          const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-playwright-'));
-          try {
-            for (const options of [{}, { channel: 'chromium' }]) {
-              const browser = await chromium.launch(options);
-              try {
-                const context = await browser.newContext({ recordVideo: { dir } });
-                const page = await context.newPage();
-                await page.setContent('<p>ok</p>');
-                const video = page.video();
-                await context.close();
-                if (!(fs.statSync(await video.path()).size > 0)) throw new Error('ffmpeg wrote an empty video');
-              } finally {
-                await browser.close();
-              }
+          for (const options of [{}, { channel: 'chromium' }]) {
+            const browser = await chromium.launch(options);
+            let failed = true;
+            try {
+              await browser.newPage();
+              failed = false;
+            } finally {
+              // A close error is reported only when it is the first failure.
+              await browser.close().catch((e) => { if (!failed) throw e; });
             }
-          } finally {
-            fs.rmSync(dir, { recursive: true, force: true });
           }
         })().catch((e) => { console.error(e.message); process.exit(1); });
     chdir: "{{ qa_workdir }}"

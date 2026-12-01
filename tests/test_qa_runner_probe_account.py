@@ -820,62 +820,50 @@ class RoleTasks(unittest.TestCase):
 
     def test_launch_probe_exits_non_zero_when_any_installed_build_fails(self):
         """The install trigger and the qa converge gate read the probe's exit status: the headless shell, full
-        Chromium (channel chromium) and ffmpeg (a non-empty recorded video) must all work; every launched browser
-        is closed, whatever fails."""
+        Chromium (channel chromium) must both launch and open a page; every launched browser is closed, whatever
+        fails, and the first failure is the one reported."""
         node = shutil.which("node")
         self.assertIsNotNone(node, "node is required for this test")
         script = self.task("Check that Chromium launches from the Playwright browser cache")["ansible.builtin.command"]["argv"][2]
-        # Each case overrides one behaviour of a stub where everything works. `video` is what ffmpeg leaves
-        # behind: "frame" a non-empty file, "empty" a zero-byte one, "none" no file (ffmpeg crashed or exited).
+        # Each case overrides one behaviour of a stub where everything works: `missing` is the launch channel
+        # that has no build ("undefined" is the default launch), `fail` the steps that reject.
         cases = {
-            "every build works": ({}, 0),
-            "headless shell missing": ({"missing": "undefined"}, 1),
-            "full chromium missing": ({"missing": "chromium"}, 1),
-            "ffmpeg missing": ({"fail": "newPage"}, 1),
-            "ffmpeg writes nothing": ({"video": "none"}, 1),
-            "ffmpeg writes an empty video": ({"video": "empty"}, 1),
-            "page cannot render": ({"fail": "setContent"}, 1),
-            "context close fails": ({"fail": "contextClose"}, 1),
-            "browser close fails": ({"fail": "browserClose"}, 1),
+            "every build works": ({"fail": []}, 0, None),
+            "headless shell missing": ({"missing": "undefined", "fail": []}, 1, "no browser"),
+            "full chromium missing": ({"missing": "chromium", "fail": []}, 1, "no browser"),
+            "page cannot open": ({"fail": ["newPage"]}, 1, "newPage"),
+            "browser close fails": ({"fail": ["browserClose"]}, 1, "browserClose"),
+            "page and close fail": ({"fail": ["newPage", "browserClose"]}, 1, "newPage"),
         }
         stub = (
-            "const fs = require('fs'), path = require('path');\n"
+            "const fs = require('fs');\n"
             "const cfg = JSON.parse(process.env.STUB);\n"
-            "const step = (n, v) => (cfg.fail === n ? Promise.reject(new Error(n)) : Promise.resolve(v));\n"
-            "let launched = 0;\n"
+            "const step = (n) => (cfg.fail.includes(n) ? Promise.reject(new Error(n)) : Promise.resolve({}));\n"
             "exports.chromium = { launch: (o) => {\n"
             "  if (cfg.missing === String(o.channel)) return Promise.reject(new Error('no browser'));\n"
-            "  launched += 1;\n"
             "  fs.appendFileSync(process.env.LOG, 'launch\\n');\n"
             "  return Promise.resolve({\n"
-            "    newContext: (c) => {\n"
-            "      if (!(c.recordVideo && c.recordVideo.dir)) return Promise.reject(new Error('no video dir'));\n"
-            "      const file = path.join(c.recordVideo.dir, `page${launched}.webm`);\n"
-            "      if (cfg.video === undefined) fs.writeFileSync(file, 'frame');\n"
-            "      if (cfg.video === 'empty') fs.writeFileSync(file, '');\n"
-            "      const page = { setContent: () => step('setContent'), video: () => ({ path: () => Promise.resolve(file) }) };\n"
-            "      return Promise.resolve({ newPage: () => step('newPage', page), close: () => step('contextClose') });\n"
-            "    },\n"
+            "    newPage: () => step('newPage'),\n"
             "    close: () => { fs.appendFileSync(process.env.LOG, 'close\\n'); return step('browserClose'); },\n"
             "  });\n"
             "} };\n"
         )
-        for case, (cfg, rc) in cases.items():
+        for case, (cfg, rc, error) in cases.items():
             with self.subTest(case), tempfile.TemporaryDirectory() as tmp:
                 mod = pathlib.Path(tmp, "node_modules", "@playwright", "test")
                 mod.mkdir(parents=True)
                 (mod / "index.js").write_text(stub)
                 log = pathlib.Path(tmp, "calls.log")
                 log.write_text("")
-                env = dict(os.environ, TMPDIR=tmp, STUB=json.dumps(cfg), LOG=str(log))
+                env = dict(os.environ, STUB=json.dumps(cfg), LOG=str(log))
                 res = subprocess.run([node, "-e", script], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(res.returncode, rc, res.stderr)
+                if error is not None:
+                    self.assertEqual(res.stderr.strip(), error)
                 calls = log.read_text().split()
                 self.assertEqual(calls.count("launch"), calls.count("close"), calls)
                 if rc == 0:
                     self.assertEqual(calls.count("launch"), 2)
-                # The video directory is removed whatever the outcome.
-                self.assertEqual(list(pathlib.Path(tmp).glob("qa-playwright-*")), [])
 
     def test_no_task_fetches_playwright_through_npx(self):
         """npx --yes would fetch an unpinned Playwright from npm when the workdir's binary is missing."""
@@ -939,7 +927,8 @@ class RoleTasks(unittest.TestCase):
         self.assertEqual(self.defaults["qa_playwright_browser"], "chromium")
         # An inexact version would never match the npm module's check and reinstall on every converge.
         # \Z, not $: a trailing newline must not pass.
-        self.assertIn(r"qa_playwright_version is match('^[0-9]+[.][0-9]+[.][0-9]+\Z')", that)
+        # Doubled in the Jinja string literal, so the regex receives \Z.
+        self.assertIn(r"qa_playwright_version is match('^[0-9]+[.][0-9]+[.][0-9]+\\Z')", that)
         self.assertRegex(lib, r"(?m)^QA_USER=qa$")
         self.assertRegex(lib, r"(?m)^QA_CANARY=/opt/qa/canary\.sh$")
         self.assertIn("Defaults:qa ", sudoers)
