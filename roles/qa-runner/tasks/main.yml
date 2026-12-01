@@ -84,19 +84,40 @@
     chdir: "{{ qa_workdir }}"
     creates: "{{ qa_workdir }}/package.json"
 
-- name: Install @playwright/test in the QA workdir
+- name: Install @playwright/test in the QA workdir at {{ qa_playwright_version }}
   community.general.npm:
     name: "@playwright/test"
+    version: "{{ qa_playwright_version }}"
     path: "{{ qa_workdir }}"
     state: present
+
+# The browser build follows the installed Playwright: when Chromium does not
+# launch from the cache (a fresh box, or a qa_playwright_version change whose
+# build is not there yet), install it. The installer also deletes the builds no
+# installed Playwright uses any more, so the cache holds one version.
+- name: Check that Chromium launches from the Playwright browser cache
+  ansible.builtin.command:
+    argv:
+      - node
+      - -e
+      - &qa_playwright_launch_script >-
+        const { chromium } = require('@playwright/test');
+        chromium.launch().then((b) => b.close()).catch((e) => { console.error(e.message); process.exit(1); });
+    chdir: "{{ qa_workdir }}"
+  environment:
+    PLAYWRIGHT_BROWSERS_PATH: "{{ qa_playwright_cache }}"
+  register: qa_playwright_launch
+  changed_when: false
+  failed_when: false
 
 - name: Install the Playwright browser and its OS dependencies
   ansible.builtin.command:
     cmd: "npx --yes playwright install --with-deps {{ qa_playwright_browser }}"
     chdir: "{{ qa_workdir }}"
-    creates: "{{ qa_playwright_cache }}"
   environment:
     PLAYWRIGHT_BROWSERS_PATH: "{{ qa_playwright_cache }}"
+  when: qa_playwright_launch.rc != 0
+  changed_when: true
 
 # Recursive with symbolic X, so a browser unpacked under a tight root umask is
 # still traversable and executable by qa, and nothing in it is writable by qa.
@@ -110,6 +131,23 @@
     owner: root
     group: root
     mode: "u=rwX,go=rX"
+
+# Root login shells get the same cache qa-run gives probes, so a root shell in
+# /opt/qa launches the managed build rather than one under /root/.cache.
+- name: Export the Playwright browser cache to login shells
+  ansible.builtin.copy:
+    content: "export PLAYWRIGHT_BROWSERS_PATH={{ qa_playwright_cache }}\n"
+    dest: /etc/profile.d/playwright.sh
+    owner: root
+    group: root
+    mode: "0644"
+
+# Playwright's default cache for root, left by installs that predate the shared
+# cache; nothing reads it once login shells export the shared one.
+- name: Remove root's default Playwright browser cache
+  ansible.builtin.file:
+    path: /root/.cache/ms-playwright
+    state: absent
 
 # --- Infisical CLI ----------------------------------------------------------
 # The box pulls QA credentials from self-hosted Infisical over the tailnet
@@ -323,6 +361,26 @@
     group: root
     mode: "0440"
     validate: visudo -cf %s
+
+# Fail the converge, not a later QA run, when qa cannot launch the browser:
+# the probe environment qa-run gives (env -i, qa's HOME, the shared cache).
+- name: Verify that Chromium launches as qa
+  ansible.builtin.command:
+    argv:
+      - runuser
+      - -u
+      - "{{ qa_user }}"
+      - --
+      - /usr/bin/env
+      - -i
+      - PATH=/usr/local/bin:/usr/bin:/bin
+      - HOME=/home/{{ qa_user }}
+      - PLAYWRIGHT_BROWSERS_PATH={{ qa_playwright_cache }}
+      - node
+      - -e
+      - *qa_playwright_launch_script
+    chdir: "{{ qa_workdir }}"
+  changed_when: false
 
 - name: Record the provisioned tool versions
   ansible.builtin.shell:

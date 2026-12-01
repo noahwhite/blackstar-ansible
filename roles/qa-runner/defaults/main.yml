@@ -23,11 +23,16 @@ qa_agent_npm_packages:
 # for the portal/console verification; --with-deps pulls the OS libraries.
 qa_workdir: /opt/qa
 qa_playwright_browser: chromium
+# The @playwright/test version the QA workdir pins (OFF-1796), so a re-converge
+# never moves Playwright on its own. Changing it is the whole upgrade: the
+# converge installs the matching browser build and Playwright's installer
+# deletes the build the old version used; no manual cache deletion.
+qa_playwright_version: "1.65.1"
 # Playwright browser cache: root-owned and readable by qa, outside /root
 # (OFF-1698). The install task sets PLAYWRIGHT_BROWSERS_PATH to it, qa-run exports
-# the same path to probes, and it is the install task's `creates` guard so a
-# re-converge is idempotent. On a Playwright version bump the cached build dir
-# changes; remove this path to force a re-pull (a fresh box installs it anyway).
+# the same path to probes, and /etc/profile.d/playwright.sh exports it to login
+# shells. The install runs only when Chromium does not launch from it, so a
+# re-converge at the same version is idempotent.
 # qa-lib.sh carries the same path; change both together.
 qa_playwright_cache: /opt/ms-playwright
 

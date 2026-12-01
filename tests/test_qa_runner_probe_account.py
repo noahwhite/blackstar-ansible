@@ -769,7 +769,6 @@ class RoleTasks(unittest.TestCase):
         self.assertEqual(cache, "/opt/ms-playwright")
         install = self.task("Install the Playwright browser and its OS dependencies")
         self.assertEqual(install["environment"]["PLAYWRIGHT_BROWSERS_PATH"], "{{ qa_playwright_cache }}")
-        self.assertEqual(install["ansible.builtin.command"]["creates"], "{{ qa_playwright_cache }}")
         d = self.task("Make the Playwright browser cache readable by qa")["ansible.builtin.file"]
         self.assertEqual((d["path"], d["owner"], d["group"]), ("{{ qa_playwright_cache }}", "root", "root"))
         # Recursive with symbolic X: every directory and browser binary under the cache is
@@ -780,6 +779,64 @@ class RoleTasks(unittest.TestCase):
         self.assertIs(d["follow"], False)
         lib = LIB.read_text()
         self.assertRegex(lib, r"PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright\b")
+
+    def test_playwright_is_pinned(self):
+        """A re-converge never moves Playwright on its own: the QA workdir installs the pinned version."""
+        self.assertRegex(str(self.defaults["qa_playwright_version"]), r"^\d+\.\d+\.\d+$")
+        npm = self.task("Install @playwright/test in the QA workdir at {{ qa_playwright_version }}")["community.general.npm"]
+        self.assertEqual(
+            (npm["name"], npm["version"], npm["path"], npm["state"]),
+            ("@playwright/test", "{{ qa_playwright_version }}", "{{ qa_workdir }}", "present"),
+        )
+
+    def test_browser_install_follows_the_installed_playwright(self):
+        """The install runs whenever Chromium does not launch from the cache, so a version change installs the
+        matching build; no `creates` guard keeps a stale cache."""
+        names = [t.get("name") for t in self.tasks]
+        check = self.task("Check that Chromium launches from the Playwright browser cache")
+        install = self.task("Install the Playwright browser and its OS dependencies")
+        self.assertLess(names.index("Install @playwright/test in the QA workdir at {{ qa_playwright_version }}"),
+                        names.index(check["name"]))
+        self.assertLess(names.index(check["name"]), names.index(install["name"]))
+        cmd = check["ansible.builtin.command"]
+        self.assertEqual(cmd["chdir"], "{{ qa_workdir }}")
+        self.assertEqual(cmd["argv"][:2], ["node", "-e"])
+        self.assertIn("chromium.launch()", cmd["argv"][2])
+        self.assertEqual(check["environment"]["PLAYWRIGHT_BROWSERS_PATH"], "{{ qa_playwright_cache }}")
+        self.assertEqual(check["register"], "qa_playwright_launch")
+        self.assertIs(check["changed_when"], False)
+        self.assertIs(check["failed_when"], False)
+        self.assertNotIn("creates", install["ansible.builtin.command"])
+        self.assertEqual(install["when"], "qa_playwright_launch.rc != 0")
+
+    def test_converge_fails_when_chromium_cannot_launch_as_qa(self):
+        names = [t.get("name") for t in self.tasks]
+        task = self.task("Verify that Chromium launches as qa")
+        argv = task["ansible.builtin.command"]["argv"]
+        self.assertEqual(argv[:4], ["runuser", "-u", "{{ qa_user }}", "--"])
+        self.assertEqual(argv[4:6], ["/usr/bin/env", "-i"])
+        self.assertIn("PLAYWRIGHT_BROWSERS_PATH={{ qa_playwright_cache }}", argv)
+        self.assertIn("HOME=/home/{{ qa_user }}", argv)
+        self.assertEqual(argv[-3:-1], ["node", "-e"])
+        self.assertEqual(argv[-1], self.task("Check that Chromium launches from the Playwright browser cache")
+                         ["ansible.builtin.command"]["argv"][2])
+        self.assertEqual(task["ansible.builtin.command"]["chdir"], "{{ qa_workdir }}")
+        self.assertIs(task["changed_when"], False)
+        for key in ("failed_when", "ignore_errors", "when"):
+            self.assertNotIn(key, task)
+        for before in ("Create the unprivileged qa probe account", "Install the Playwright browser and its OS dependencies",
+                       "Make the Playwright browser cache readable by qa"):
+            self.assertLess(names.index(before), names.index(task["name"]), before)
+
+    def test_root_login_shell_exports_the_browser_cache(self):
+        t = self.task("Export the Playwright browser cache to login shells")["ansible.builtin.copy"]
+        self.assertEqual(t["dest"], "/etc/profile.d/playwright.sh")
+        self.assertEqual(t["content"], "export PLAYWRIGHT_BROWSERS_PATH={{ qa_playwright_cache }}\n")
+        self.assertEqual((t["owner"], t["group"], t["mode"]), ("root", "root", "0644"))
+
+    def test_roots_default_browser_cache_is_removed(self):
+        t = self.task("Remove root's default Playwright browser cache")["ansible.builtin.file"]
+        self.assertEqual((t["path"], t["state"]), ("/root/.cache/ms-playwright", "absent"))
 
     def test_overrides_the_static_files_cannot_follow_are_refused_first(self):
         first = self.tasks[0]
