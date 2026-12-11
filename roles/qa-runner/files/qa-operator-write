@@ -85,6 +85,7 @@ for ((p = 0; p < i; p++)); do
     slug) pattern=$QA_SLUG ;;
     host) pattern=$QA_HOST ;;
     id) pattern=$QA_ID ;;
+    *) refuse "$cmd: argument $((p + 1)) has no allowlist" ;;
   esac
   [[ ${args[p]} =~ $pattern ]] || refuse "$cmd: argument $((p + 1)) is outside its <${kinds[p]}> allowlist"
 done

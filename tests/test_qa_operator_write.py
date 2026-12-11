@@ -92,7 +92,7 @@ class WriterCase(unittest.TestCase):
                 name,
                 "#!/bin/bash\n"
                 f"{{ printf 'host=%s\\x1f' {name}; printf '%s\\x1f' \"$@\"; "
-                "printf 'stdin='; cat; printf '\\n'; }} >> "
+                "printf 'stdin='; cat; printf '\\n'; } >> "
                 f"{self.requests}\n"
                 "exit 0\n",
             )
@@ -159,6 +159,43 @@ class WriterCase(unittest.TestCase):
         res = self.run_writer(*words, env=env)
         self.assert_accepted_result(res, words)
         return res
+
+
+class RecordingStubs(WriterCase):
+    """The no-request assertions mean something only if every stub records a call."""
+
+    def test_each_stub_records_its_host_arguments_and_stdin(self):
+        for name in REQUEST_PROGRAMS:
+            with self.subTest(stub=name):
+                self.requests.write_text("")
+                res = subprocess.run(
+                    [str(self.bin / name), "https://example.invalid", "a b"],
+                    input="body",
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(
+                    self.request_log(),
+                    f"host={name}\x1fhttps://example.invalid\x1fa b\x1fstdin=body\n",
+                )
+
+    def test_a_call_with_stderr_discarded_is_still_recorded(self):
+        # The wiring the refusal tests rely on: a lookup the wrapper would make
+        # through the library constant or the fixed PATH reaches a stub even
+        # when its stderr is thrown away.
+        self.requests.write_text("")
+        subprocess.run(
+            ["/bin/bash", "-c", f'. "{self.lib}"; qa_clean_env; curl -s x 2>/dev/null; "$QA_INFISICAL" login 2>/dev/null'],
+            input="",
+            capture_output=True,
+            text=True,
+            env={},
+            timeout=60,
+        )
+        calls = [l.split("\x1f")[0] for l in self.request_log().splitlines()]
+        self.assertEqual(calls, ["host=curl", "host=infisical"])
 
 
 class WriterAccepts(WriterCase):
@@ -256,6 +293,12 @@ class WriterRefuses(WriterCase):
         ):
             with self.subTest(args=args):
                 self.assert_refused(*args)
+
+    def test_arity_refusals_name_the_fault(self):
+        res = self.assert_refused("cell-retry", "a", "b")
+        self.assertEqual(res.stderr, f"{NAME}: refusing: cell-retry: too many arguments\n")
+        res = self.assert_refused("qa-cancel-run", "j")
+        self.assertEqual(res.stderr, f"{NAME}: refusing: qa-cancel-run: too few arguments\n")
 
     def test_positional_arguments_starting_with_a_dash(self):
         for args in (
