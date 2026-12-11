@@ -1,0 +1,10 @@
+# Managed by the blackstar-ansible qa-runner role (OFF-1759). Do not edit by hand.
+#
+# The unprivileged QA writer account reaches root only through the root-owned
+# writer wrapper at the one path below. sudo resets the environment and the
+# entry has no SETENV tag and no wildcards, so a caller cannot pass variables
+# through to the wrapper or redirect the entry to another command. The wrapper
+# is delivered by OFF-1892 at that path and validates the command grammar
+# itself, because this entry lets qa-operator invoke it directly through sudo.
+Defaults:qa-operator env_reset, !setenv
+qa-operator ALL=(root) NOPASSWD: /usr/local/sbin/qa-operator-write

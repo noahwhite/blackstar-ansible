@@ -41,6 +41,12 @@ qa_playwright_cache: /opt/ms-playwright
 qa_user: qa
 qa_probe_workdir: /opt/qa/work
 
+# The unprivileged QA writer account (OFF-1759): fixed at qa-operator, pinned
+# by the override assertion because roles/qa-runner/files/
+# sudoers-officina-qa-operator carries the name literally. Its login shell is
+# the root-owned command dispatcher at /usr/local/sbin/qa-operator-dispatcher.
+qa_operator_user: qa-operator
+
 # Self-hosted Infisical host the box authenticates to (tailnet-only). The QA
 # universal-auth identity's client id/secret are delivered separately (Tofu in
 # officina provisions the identity); this role only installs the CLI + points
