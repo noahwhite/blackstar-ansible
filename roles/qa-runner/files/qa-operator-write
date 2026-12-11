@@ -22,8 +22,8 @@
 # --env takes the next word, dev or devstage, at most once. Exactly one of
 # --remove-backups and --keep-backups is required where the command takes them.
 #
-# Exit status: 1 refused (one "refusing:" line on stderr, before any lookup or
-# request); 3 a valid command, for which no request is sent.
+# Exit status: 1 for grammar refusal or credential failure, 3 after both
+# writer credentials validate. No command sends a request.
 QA_LIB=/usr/local/lib/officina-qa/qa-lib.sh
 # shellcheck source=qa-lib.sh
 . "$QA_LIB" || exit 1
@@ -116,6 +116,29 @@ while [ "$i" -lt "$count" ]; do
   esac
 done
 [ "$flags" != backups ] || [ -n "$backups" ] || refuse "$cmd needs --remove-backups or --keep-backups"
+
+QA_ENV_FILE=/etc/officina-qa/writer-infisical.env
+[[ ! -L $QA_ENV_FILE && -f $QA_ENV_FILE && -r $QA_ENV_FILE ]] || qa_die "cannot read the writer credential file"
+# Root can pass -r even when the owner read bit is clear.
+[[ $(stat -c %A -- "$QA_ENV_FILE") == -r* ]] || qa_die "writer credential file lacks owner read permission"
+qa_login
+
+# Read both keys in one folder lookup. Validate the decoded strings inside
+# jq before Bash can discard NULs or strip trailing newlines. Discard the
+# result and diagnostics, even if the CLI fails after writing valid JSON.
+set -o pipefail
+INFISICAL_TOKEN="$QA_TOKEN" "$QA_INFISICAL" secrets --projectId="$QA_PROJECT" \
+  --env="$QA_ENVIRONMENT" --path="$QA_FOLDER" --domain="$QA_DOMAIN" --silent --output json 2>/dev/null |
+  "$QA_JQ" -se '
+    def valid($key):
+      map(select(.secretKey == $key) | .secretValue)
+      | length == 1 and (.[0] | type == "string" and length > 0
+        and (explode | all(. >= 32 and . != 127)));
+    length == 1 and (.[0] | type == "array"
+      and valid("QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_ID")
+      and valid("QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_SECRET"))
+  ' >/dev/null 2>&1 || qa_die "reading the writer credentials failed"
+unset QA_TOKEN
 
 printf '%s: %s: accepted; no request is sent\n' "${0##*/}" "$cmd" >&2
 exit 3

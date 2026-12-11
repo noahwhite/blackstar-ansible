@@ -15,6 +15,7 @@ check the role task that installs it.
 Run with
     python3 -m unittest discover -s tests -v
 """
+import json
 import os
 import pathlib
 import re
@@ -61,6 +62,15 @@ COMMANDS = [
 # Programs a request or a credential lookup would run: each is a stub that
 # records its name (the host), its arguments and its stdin.
 REQUEST_PROGRAMS = ("infisical", "curl", "wget", "jq", "setpriv", "sudo", "ssh", "nc")
+BOOTSTRAP = """QA_INFISICAL_HOST=https://example.invalid
+QA_INFISICAL_PROJECT_ID=officina
+QA_INFISICAL_ENV=dev
+QA_INFISICAL_PATH=/qa-operator-write
+export QA_INFISICAL_CLIENT_ID='fixture-id'
+QA_INFISICAL_CLIENT_SECRET="fixture-secret" # comment
+"""
+WRITER_KEYS = ["QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_ID", "QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_SECRET"]
+PROTECTED = ("fixture-id", "fixture-secret", "fixture-token", "writer-id", "writer-secret")
 
 
 def replace_constant(text, name, value):
@@ -97,6 +107,8 @@ class WriterCase(unittest.TestCase):
                 "exit 0\n",
             )
         lib = LIB.read_text()
+        self.login_marker = self.tmp / "login-started"
+        lib = replace_once(lib, "qa_login() {", f"qa_login() {{\n  : > {self.login_marker}")
         lib = replace_constant(lib, "QA_ENV_FILE", str(self.tmp / "infisical.env"))
         lib = replace_constant(lib, "QA_INFISICAL", str(self.bin / "infisical"))
         lib = replace_constant(lib, "QA_SETPRIV", str(self.bin / "setpriv"))
@@ -108,8 +120,39 @@ class WriterCase(unittest.TestCase):
         self.lib = self.tmp / "qa-lib.sh"
         self.lib.write_text(lib)
         self.writer = self.tmp / NAME
-        self.writer.write_text(replace_constant(WRITER.read_text(), "QA_LIB", str(self.lib)))
+        self.bootstrap = self.tmp / "writer-infisical.env"
+        self.bootstrap.write_text(BOOTSTRAP)
+        self.bootstrap.chmod(0o600)
+        text = replace_constant(WRITER.read_text(), "QA_LIB", str(self.lib))
+        self.writer.write_text(text.replace("/etc/officina-qa/writer-infisical.env", str(self.bootstrap)))
         self.writer.chmod(0o755)
+        self.response = self.tmp / "response.json"
+        self.values = dict(zip(WRITER_KEYS, PROTECTED[-2:]))
+        self.write_response(self.values)
+        # Keep the argv record, but pass jq its original stdin untouched.
+        self._stub("jq", "#!/bin/bash\n"
+                   f"printf 'host=jq\\x1f%s\\n' \"$*\" >> {self.requests}\n"
+                   'exec /usr/bin/jq "$@"\n')
+        self._stub("infisical", f"""#!/bin/bash
+printf 'host=infisical\\x1f%s\\n' "$*" >> {self.requests}
+echo 'fixture-id fixture-secret fixture-token writer-id writer-secret' >&2
+case "$1" in
+  login)
+    [[ $INFISICAL_UNIVERSAL_AUTH_CLIENT_ID == fixture-id &&
+       $INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET == fixture-secret ]] || exit 90
+    echo fixture-token ;;
+  secrets)
+    [[ $INFISICAL_TOKEN == fixture-token ]] || exit 91
+    cat {self.response} ;;
+  *) exit 92 ;;
+esac
+[[ ! -e {self.tmp}/fail-$1 ]]
+""")
+
+    def write_response(self, values):
+        self.response.write_text(json.dumps([
+            {"secretKey": key, "secretValue": value} for key, value in values.items()
+        ]))
 
     def _stub(self, name, text):
         path = self.bin / name
@@ -133,7 +176,14 @@ class WriterCase(unittest.TestCase):
     def request_log(self):
         return self.requests.read_text()
 
+    def assert_private(self, res):
+        for value in PROTECTED:
+            for channel in (res.stdout, res.stderr, self.request_log(), *res.args):
+                self.assertNotIn(value, channel)
+        self.assertNotRegex(self.request_log(), r"host=(?!infisical\x1f|jq\x1f)")
+
     def assert_refused_result(self, res, args):
+        self.assertFalse(self.login_marker.exists(), "grammar refusal reached bootstrap parsing")
         self.assertEqual(res.returncode, 1, f"wrapper did not refuse {args!r}: {res.stderr!r}")
         self.assertEqual(res.stdout, "", f"wrapper printed to stdout for {args!r}")
         self.assertTrue(
@@ -144,27 +194,86 @@ class WriterCase(unittest.TestCase):
 
     def assert_refused(self, *args, env=None):
         """Non-zero, one refusal line, and no stub ran: no lookup, no request."""
+        self.login_marker.unlink(missing_ok=True)
         self.requests.write_text("")
         res = self.run_writer(*args, env=env)
         self.assert_refused_result(res, args)
         return res
 
     def assert_accepted_result(self, res, words):
+        self.assertTrue(self.login_marker.exists())
+        self.assert_private(res)
+        self.assertIn("host=infisical\x1flogin ", self.request_log())
+        self.assertIn("host=infisical\x1fsecrets --projectId=officina --env=dev --path=/qa-operator-write",
+                      self.request_log())
         self.assertNotIn("refusing", res.stderr, f"wrapper refused {words!r}")
         self.assertEqual(res.returncode, 3, f"{words!r}: {res.stderr!r}")
         self.assertEqual(res.stderr, f"{NAME}: {words[0]}: accepted; no request is sent\n")
         self.assertEqual(res.stdout, "")
 
     def assert_accepted(self, *words, env=None):
+        self.requests.write_text("")
         res = self.run_writer(*words, env=env)
         self.assert_accepted_result(res, words)
         return res
 
 
+class WriterCredentials(WriterCase):
+    def assert_failed(self, calls):
+        self.requests.write_text("")
+        res = self.run_writer("me")
+        self.assert_private(res)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertEqual(re.findall(r"host=infisical\x1f(\w+)", self.request_log()), calls)
+
+    def test_absent_unreadable_and_nonregular(self):
+        self.bootstrap.chmod(0)
+        self.assert_failed([])
+        self.bootstrap.unlink()
+        self.assert_failed([])
+        target = self.tmp / "valid"
+        target.write_text(BOOTSTRAP)
+        self.bootstrap.symlink_to(target)
+        self.assert_failed([])
+        self.bootstrap.unlink()
+        self.bootstrap.mkdir()
+        self.assert_failed([])
+        self.bootstrap.rmdir()
+        os.mkfifo(self.bootstrap)
+        self.assert_failed([])
+
+    def test_malformed_missing_or_empty_assignment(self):
+        for bad in ("bad", "X=$(id)", 'X="$HOME"', "X=a\r", "X='unclosed"):
+            with self.subTest(bad=bad):
+                self.bootstrap.write_text(BOOTSTRAP + bad)
+                self.assert_failed([])
+        for line in BOOTSTRAP.splitlines():
+            for replacement in ("", line.split("=")[0] + "="):
+                with self.subTest(line=line, replacement=replacement):
+                    self.bootstrap.write_text(BOOTSTRAP.replace(line, replacement))
+                    self.assert_failed([])
+
+    def test_login_or_lookup_fails_even_with_output(self):
+        for command, calls in (("login", ["login"]), ("secrets", ["login", "secrets"])):
+            failure = self.tmp / f"fail-{command}"
+            failure.touch()
+            self.assert_failed(calls)
+            failure.unlink()
+
+    def test_either_key_missing_empty_or_containing_controls(self):
+        for key in WRITER_KEYS:
+            self.write_response({k: v for k, v in self.values.items() if k != key})
+            self.assert_failed(["login", "secrets"])
+            for value in ("", None, "a\0b", "a\r", "a\n", "a\tb", "\x01a", "a\x1f", "a\x7f"):
+                with self.subTest(key=key, value=value):
+                    self.write_response({**self.values, key: value})
+                    self.assert_failed(["login", "secrets"])
+
+
 class RecordingStubs(WriterCase):
     """The no-request assertions mean something only if every stub records a call."""
 
-    def test_each_stub_records_its_host_arguments_and_stdin(self):
+    def test_each_stub_records_its_host_and_arguments(self):
         for name in REQUEST_PROGRAMS:
             with self.subTest(stub=name):
                 self.requests.write_text("")
@@ -175,6 +284,9 @@ class RecordingStubs(WriterCase):
                     text=True,
                     timeout=60,
                 )
+                if name in ("infisical", "jq"):
+                    self.assertEqual(self.request_log(), f"host={name}\x1fhttps://example.invalid a b\n")
+                    continue
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(
                     self.request_log(),
