@@ -406,14 +406,8 @@
 # group. The wrapper itself is delivered by OFF-1892 at the path the sudoers
 # entry names; /etc/officina-qa stays root-only, so the account cannot reach
 # the runner's QA credential directory.
-- name: Create the unprivileged qa-operator writer account
-  ansible.builtin.user:
-    name: "{{ qa_operator_user }}"
-    shell: /usr/local/sbin/qa-operator-dispatcher
-    create_home: true
-    groups: ""
-    append: false
-
+# The dispatcher is installed before the account that names it as its login
+# shell, so a failed converge never leaves the account with a missing shell.
 - name: Install the qa-operator dispatcher
   ansible.builtin.copy:
     src: qa-operator-dispatcher
@@ -421,6 +415,14 @@
     owner: root
     group: root
     mode: "0755"
+
+- name: Create the unprivileged qa-operator writer account
+  ansible.builtin.user:
+    name: "{{ qa_operator_user }}"
+    shell: /usr/local/sbin/qa-operator-dispatcher
+    create_home: true
+    groups: ""
+    append: false
 
 - name: Install the qa-operator sudoers entries
   ansible.builtin.copy:

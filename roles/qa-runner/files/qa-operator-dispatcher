@@ -76,14 +76,20 @@ case ${words[0]} in
           [ "$n" -eq 5 ] || refuse 'refusing: --env takes exactly one value and ends the command'
           env_ok "${words[4]}" || refuse 'refusing: --env takes dev or devstage'
           ;;
-        -*) refuse "refusing: unknown flag ${words[3]}" ;;
+        -*) refuse "refusing: unknown flag ${words[3]:0:64}" ;;
         *)
           pos_ok "${words[3]}" slug || refuse 'refusing: invalid size'
           case $n in
             4) ;;
-            5) refuse 'refusing: --env takes a value after it' ;;
+            5)
+              case ${words[4]} in
+                --env) refuse 'refusing: --env takes a value after it' ;;
+                -*) refuse "refusing: unknown flag ${words[4]:0:64}" ;;
+                *) refuse 'refusing: too many arguments' ;;
+              esac
+              ;;
             6)
-              [ "${words[4]}" = "--env" ] || refuse "refusing: unknown flag ${words[4]}"
+              [ "${words[4]}" = "--env" ] || refuse "refusing: unknown flag ${words[4]:0:64}"
               env_ok "${words[5]}" || refuse 'refusing: --env takes dev or devstage'
               ;;
             *) refuse 'refusing: too many arguments' ;;
@@ -127,7 +133,7 @@ case ${words[0]} in
       env_ok "${words[3]}" || refuse 'refusing: --env takes dev or devstage'
     fi
     ;;
-  *) refuse "refusing: unknown command ${words[0]}" ;;
+  *) refuse "refusing: unknown command ${words[0]:0:64}" ;;
 esac
 
 # --- hand the validated words to the writer wrapper ---------------------------

@@ -361,6 +361,17 @@ class Sudoers(unittest.TestCase):
         user_rules = [l for l in self.rules if not l.startswith("Defaults")]
         self.assertEqual(user_rules, [f"qa-operator ALL=(root) NOPASSWD: {WRAPPER_PATH}"])
 
+    def test_the_dispatcher_calls_the_sudoers_wrapper_path(self):
+        # The runtime tests overwrite the dispatcher's constants before running
+        # it, so the committed values are checked here: the dispatcher must hand
+        # off to the exact wrapper path the sudoers rule grants, or every QA
+        # write fails on the runner with both the guard and visudo green.
+        user_rules = [l for l in self.rules if not l.startswith("Defaults")]
+        wrapper = user_rules[0].split("NOPASSWD: ")[1]
+        text = DISPATCHER.read_text()
+        self.assertIn(f"QA_OPERATOR_WRITE={wrapper}", text)
+        self.assertIn("QA_SUDO=/usr/bin/sudo", text)
+
     def test_environment_is_reset_and_never_settable(self):
         self.assertIn("Defaults:qa-operator env_reset, !setenv", self.rules)
         self.assertNotRegex("\n".join(self.rules), r"SETENV|env_keep|\*|\?|ALL\s+ALL|\(ALL")
@@ -422,6 +433,13 @@ class RoleTasks(unittest.TestCase):
             names.index("Install the qa-operator dispatcher"),
             names.index("Install the qa-operator sudoers entries"),
         )
+        # The account's login shell is the dispatcher, so the dispatcher must
+        # exist before the account is created: a failed converge then never
+        # leaves the account with a missing login shell.
+        self.assertLess(
+            names.index("Install the qa-operator dispatcher"),
+            names.index("Create the unprivileged qa-operator writer account"),
+        )
 
     def test_credential_directory_stays_root_only(self):
         # AC3: /etc/officina-qa (0700 root:root) is enforced by the existing task and
@@ -430,10 +448,18 @@ class RoleTasks(unittest.TestCase):
         self.assertEqual((f["path"], f["state"], f["owner"], f["group"], f["mode"]),
                          ("/etc/officina-qa", "directory", "root", "root", "0700"))
         self.assertNotIn("recurse", f)
+        # Every task's file and command locations are scanned, not only the
+        # three file modules: any other task touching /etc/officina-qa would
+        # weaken the root-only guarantee AC3 relies on.
         for t in self.tasks:
-            for module in ("ansible.builtin.copy", "ansible.builtin.template", "ansible.builtin.lineinfile"):
-                dest = str((t.get(module) or {}).get("dest", ""))
-                self.assertFalse(dest.startswith("/etc/officina-qa"), t.get("name"))
+            if t.get("name") == "Restrict the QA credential directory to root":
+                continue
+            for module_args in t.values():
+                if not isinstance(module_args, dict):
+                    continue
+                for key in ("path", "dest", "src", "cmd"):
+                    value = str(module_args.get(key, ""))
+                    self.assertFalse(value.startswith("/etc/officina-qa"), t.get("name"))
 
     def test_no_task_grants_qa_operator_anything_else(self):
         # No file task, no cron, no key: the only qa-operator artifacts are the
