@@ -4,13 +4,15 @@
 # box reports no changes.
 # =============================================================================
 
-# The QA wrapper library (qa-lib.sh) and the qa sudoers file are static files
-# that carry these values literally (OFF-1698). Fail before changing anything
-# rather than converge a box whose wrappers point elsewhere.
+# The QA wrapper library (qa-lib.sh), the qa sudoers file (OFF-1698) and the
+# qa-operator sudoers file (OFF-1759) are static files that carry these values
+# literally. Fail before changing anything rather than converge a box whose
+# wrappers or sudoers entries point elsewhere.
 - name: Refuse overrides the static QA wrapper files cannot follow
   ansible.builtin.assert:
     that:
       - qa_user == 'qa'
+      - qa_operator_user == 'qa-operator'
       - qa_workdir == '/opt/qa'
       - qa_playwright_cache == '/opt/ms-playwright'
       - qa_playwright_browser == 'chromium'
@@ -19,6 +21,8 @@
       qa_user, qa_workdir and qa_playwright_cache are fixed at qa, /opt/qa and
       /opt/ms-playwright: roles/qa-runner/files/qa-lib.sh and
       sudoers-officina-qa carry them literally, so change those files with them.
+      qa_operator_user is fixed at qa-operator:
+      sudoers-officina-qa-operator carries it literally.
       qa_playwright_browser is fixed at chromium, which the launch checks drive.
       qa_playwright_version is an exact version (x.y.z), so a re-converge never
       reinstalls Playwright.
@@ -388,6 +392,44 @@
   ansible.builtin.copy:
     src: sudoers-officina-qa
     dest: /etc/sudoers.d/officina-qa
+    owner: root
+    group: root
+    mode: "0440"
+    validate: visudo -cf %s
+
+# --- Unprivileged qa-operator writer account (OFF-1759) -----------------------
+# QA writes go through qa-operator, which logs in to the root-owned command
+# dispatcher, never a shell. The dispatcher accepts only -c "<command>", splits
+# it into words without eval or a shell, refuses everything outside the
+# allowlisted grammar, and hands the validated words to the root-owned writer
+# wrapper through its one sudoers entry. qa-operator is in no sudo or docker
+# group. The wrapper itself is delivered by OFF-1892 at the path the sudoers
+# entry names; /etc/officina-qa stays root-only, so the account cannot reach
+# the runner's QA credential directory.
+# The dispatcher is installed before the account that names it as its login
+# shell, so a failed converge never leaves the account with a missing shell.
+- name: Install the qa-operator dispatcher
+  ansible.builtin.copy:
+    src: qa-operator-dispatcher
+    dest: /usr/local/sbin/qa-operator-dispatcher
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Create the unprivileged qa-operator writer account
+  ansible.builtin.user:
+    name: "{{ qa_operator_user }}"
+    shell: /usr/local/sbin/qa-operator-dispatcher
+    # No home directory: the account is dispatcher-only and never needs one,
+    # so it gets no writable home to persist state in.
+    create_home: false
+    groups: ""
+    append: false
+
+- name: Install the qa-operator sudoers entries
+  ansible.builtin.copy:
+    src: sudoers-officina-qa-operator
+    dest: /etc/sudoers.d/officina-qa-operator
     owner: root
     group: root
     mode: "0440"

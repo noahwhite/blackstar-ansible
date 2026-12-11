@@ -1,0 +1,150 @@
+#!/bin/bash -p
+# qa-operator-dispatcher -c "<command>" (OFF-1759): the login shell of the
+# unprivileged QA writer account qa-operator. Never a shell. It accepts exactly
+# one invocation form, -c "<command>", splits the command into words without
+# eval or a shell, refuses every input outside the allowlisted grammar, and
+# hands the validated words to the root-owned writer wrapper through sudo.
+#
+# The writer wrapper (OFF-1892) validates the grammar itself, because the one
+# sudoers entry also lets qa-operator invoke the wrapper without the dispatcher.
+# Installed root:root 0755; nothing here is writable by qa-operator.
+export LC_ALL=C
+QA_SUDO=/usr/bin/sudo
+QA_OPERATOR_WRITE=/usr/local/sbin/qa-operator-write
+
+refuse() {
+  printf 'qa-operator-dispatcher: %s\n' "$1" >&2
+  exit 1
+}
+
+# --- invocation contract: exactly -c "<command>" ------------------------------
+# An interactive login (no arguments, however argv[0] was set) and every other
+# invocation form exit non-zero without starting a shell or running a command.
+[ "$#" -eq 2 ] || refuse 'usage: qa-operator-dispatcher -c "<command>"'
+[ "$1" = "-c" ] || refuse 'refusing: only -c "<command>" is accepted'
+command=$2
+
+# --- command-string rules -----------------------------------------------------
+# Words are separated by exactly one ASCII space. A leading, trailing or
+# doubled space, any other whitespace, control characters, quotes,
+# backslashes (never parsed), '/', '..', '?' and '#' are refused, as is any
+# character outside [A-Za-z0-9._-], so no word can carry a metacharacter.
+[ -n "$command" ] || refuse 'refusing: empty command'
+word='[A-Za-z0-9._-]+'
+command_re="^${word}( ${word})*$"
+[[ $command =~ $command_re ]] || refuse 'refusing: invalid characters or spacing in the command'
+[[ $command != *..* ]] || refuse 'refusing: ".." is refused'
+
+# --- split into words (no eval, no shell) -------------------------------------
+words=()
+IFS=' ' read -r -a words <<< "$command"
+[ "${#words[@]}" -ge 1 ] || refuse 'refusing: empty command'
+
+# --- per-argument allowlists --------------------------------------------------
+# An argument that does not match its allowlist is refused; the operator
+# validates the value's meaning. A word that starts with '-' is a flag token:
+# only the flags this grammar knows are accepted, and only where it allows them.
+pos_ok() {
+  case $1 in -*) return 1 ;; esac
+  case $2 in
+    slug) [[ $1 =~ ^[a-z0-9_-]{1,64}$ ]] ;;
+    host) [[ $1 =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ ]] ;;
+    id) [[ $1 =~ ^[A-Za-z0-9-]{1,64}$ ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+env_ok() {
+  case $1 in dev | devstage) return 0 ;; esac
+  return 1
+}
+
+# --- the allowlisted command grammar ------------------------------------------
+n=${#words[@]}
+case ${words[0]} in
+  me)
+    [ "$n" -eq 1 ] || refuse 'refusing: me takes no arguments'
+    ;;
+  cell-create)
+    # cell-create <shape> <jurisdiction> [size] [--env dev|devstage]
+    [ "$n" -ge 3 ] || refuse 'refusing: cell-create takes <shape> <jurisdiction> [size] [--env dev|devstage]'
+    pos_ok "${words[1]}" slug || refuse 'refusing: invalid shape'
+    pos_ok "${words[2]}" slug || refuse 'refusing: invalid jurisdiction'
+    if [ "$n" -ge 4 ]; then
+      case ${words[3]} in
+        --env)
+          [ "$n" -eq 5 ] || refuse 'refusing: --env takes exactly one value and ends the command'
+          env_ok "${words[4]}" || refuse 'refusing: --env takes dev or devstage'
+          ;;
+        -*) refuse "refusing: unknown flag ${words[3]:0:64}" ;;
+        *)
+          pos_ok "${words[3]}" slug || refuse 'refusing: invalid size'
+          case $n in
+            4) ;;
+            5)
+              case ${words[4]} in
+                --env) refuse 'refusing: --env takes a value after it' ;;
+                -*) refuse "refusing: unknown flag ${words[4]:0:64}" ;;
+                *) refuse 'refusing: too many arguments' ;;
+              esac
+              ;;
+            6)
+              case ${words[4]} in
+                --env) env_ok "${words[5]}" || refuse 'refusing: --env takes dev or devstage' ;;
+                -*) refuse "refusing: unknown flag ${words[4]:0:64}" ;;
+                *) refuse 'refusing: too many arguments' ;;
+              esac
+              ;;
+            *) refuse 'refusing: too many arguments' ;;
+          esac
+          ;;
+      esac
+    fi
+    ;;
+  cell-retry)
+    # cell-retry <host>
+    [ "$n" -eq 2 ] || refuse 'refusing: cell-retry takes <host>'
+    pos_ok "${words[1]}" host || refuse 'refusing: invalid host'
+    ;;
+  cell-delete-failed | cell-remove)
+    # cell-delete-failed|cell-remove <host> --remove-backups|--keep-backups
+    [ "$n" -eq 3 ] || refuse "refusing: ${words[0]} takes <host> --remove-backups|--keep-backups"
+    pos_ok "${words[1]}" host || refuse 'refusing: invalid host'
+    case ${words[2]} in
+      --remove-backups | --keep-backups) ;;
+      *) refuse "refusing: ${words[0]} takes exactly one of --remove-backups, --keep-backups" ;;
+    esac
+    ;;
+  job-resume)
+    # job-resume <jobId>
+    [ "$n" -eq 2 ] || refuse 'refusing: job-resume takes <jobId>'
+    pos_ok "${words[1]}" id || refuse 'refusing: invalid jobId'
+    ;;
+  qa-cancel-run)
+    # qa-cancel-run <jobId> <step>
+    [ "$n" -eq 3 ] || refuse 'refusing: qa-cancel-run takes <jobId> <step>'
+    pos_ok "${words[1]}" id || refuse 'refusing: invalid jobId'
+    pos_ok "${words[2]}" slug || refuse 'refusing: invalid step'
+    ;;
+  tenant-deprovision | deprovision-retry)
+    # tenant-deprovision|deprovision-retry <tenantId> [--env dev|devstage]
+    [ "$n" -ge 2 ] || refuse "refusing: ${words[0]} takes <tenantId> [--env dev|devstage]"
+    pos_ok "${words[1]}" id || refuse 'refusing: invalid tenantId'
+    if [ "$n" -ge 3 ]; then
+      [ "${words[2]}" = "--env" ] || refuse "refusing: ${words[0]} takes only [--env dev|devstage]"
+      [ "$n" -ge 4 ] || refuse 'refusing: --env takes a value after it'
+      [ "$n" -le 4 ] || refuse 'refusing: too many arguments'
+      env_ok "${words[3]}" || refuse 'refusing: --env takes dev or devstage'
+    fi
+    ;;
+  *) refuse "refusing: unknown command ${words[0]:0:64}" ;;
+esac
+
+# --- hand the validated words to the writer wrapper ---------------------------
+# Scrub the environment before the handoff: sudo's env_reset still checks its
+# built-in env_check set (LANG, LC_*, TERM and friends) against the caller's
+# environment, so the handoff re-execs under env -i, the way qa-lib.sh does.
+# -u root names the target account explicitly, matching the (root) sudoers
+# entry. The wrapper (OFF-1892) must not trust its environment either, because
+# the sudoers entry lets qa-operator invoke it directly through sudo.
+exec /usr/bin/env -i "$QA_SUDO" --non-interactive -u root -- "$QA_OPERATOR_WRITE" "${words[@]}"
