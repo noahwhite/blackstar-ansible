@@ -59,8 +59,7 @@ COMMANDS = [
     ["deprovision-retry", "t-77", "--env", "devstage"],
 ]
 
-# Programs a request or a credential lookup would run: each is a stub that
-# records its name (the host), its arguments and its stdin.
+# All stubs record their name and arguments. Only request stubs record stdin.
 REQUEST_PROGRAMS = ("infisical", "curl", "wget", "jq", "setpriv", "sudo", "ssh", "nc")
 BOOTSTRAP = """QA_INFISICAL_HOST=https://example.invalid
 QA_INFISICAL_PROJECT_ID=officina
@@ -204,7 +203,8 @@ esac
         self.assertTrue(self.login_marker.exists())
         self.assert_private(res)
         self.assertIn("host=infisical\x1flogin ", self.request_log())
-        self.assertIn("host=infisical\x1fsecrets --projectId=officina --env=dev --path=/qa-operator-write",
+        self.assertIn("host=infisical\x1fsecrets --projectId=officina --env=dev --path=/qa-operator-write "
+                      "--domain=https://example.invalid/api",
                       self.request_log())
         self.assertNotIn("refusing", res.stderr, f"wrapper refused {words!r}")
         self.assertEqual(res.returncode, 3, f"{words!r}: {res.stderr!r}")
@@ -225,6 +225,12 @@ class WriterCredentials(WriterCase):
         self.assert_private(res)
         self.assertEqual(res.returncode, 1, res.stderr)
         self.assertEqual(re.findall(r"host=infisical\x1f(\w+)", self.request_log()), calls)
+        return res
+
+    def test_missing_owner_read_bit_even_when_readable(self):
+        # Model root's successful -r check on a mode-000 file without requiring root.
+        self._stub("stat", "#!/bin/bash\necho ----------\n")
+        self.assert_failed([])
 
     def test_absent_unreadable_and_nonregular(self):
         self.bootstrap.chmod(0)
@@ -259,6 +265,11 @@ class WriterCredentials(WriterCase):
             failure.touch()
             self.assert_failed(calls)
             failure.unlink()
+
+    def test_malformed_lookup_suppresses_parser_diagnostics(self):
+        self.response.write_text(PROTECTED[-1])
+        res = self.assert_failed(["login", "secrets"])
+        self.assertEqual(res.stderr, f"{NAME}: reading the writer credentials failed\n")
 
     def test_either_key_missing_empty_or_containing_controls(self):
         for key in WRITER_KEYS:
