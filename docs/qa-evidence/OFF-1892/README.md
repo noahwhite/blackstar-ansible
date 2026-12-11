@@ -6,7 +6,8 @@ Deployment review of "Add the QA writer wrapper behind the qa-operator dispatche
   The deployed `/usr/local/sbin/qa-operator-write`, `/usr/local/lib/officina-qa/qa-lib.sh`, `/usr/local/sbin/qa-operator-dispatcher` and `/etc/sudoers.d/officina-qa-operator` are byte-identical (SHA-256) to dd866a8.
 - Environment: `officina-qa-runner-1` (QA runner, dev tier), reached as root over Tailscale SSH; every `qa-operator` check ran through `runuser`.
 - Fixtures: none; no probe performed a mutation, and no QA probe read a file in `/etc/officina-qa`.
-  The read-only canary lane checks are the only requests the run sent.
+  Only the two canary runs (the `/opt/qa/canary.sh` smoke as root and the `qa-canary` regression run as `qa`) read `infisical.env`, through root-owned code, to log in to Infisical and read their lane credentials.
+  Those Infisical calls and the canary's read-only lane checks are the only requests the run sent.
 - Verified: 2026-12-11, 20:43Z to 20:47Z.
 - Raw assertion output (sanitized: no values) is attached to the Linear story.
 
