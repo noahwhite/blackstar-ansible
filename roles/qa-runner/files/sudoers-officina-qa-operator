@@ -1,10 +1,16 @@
 # Managed by the blackstar-ansible qa-runner role (OFF-1759). Do not edit by hand.
 #
 # The unprivileged QA writer account reaches root only through the root-owned
-# writer wrapper at the one path below. sudo resets the environment and the
-# entry has no SETENV tag and no wildcards, so a caller cannot pass variables
-# through to the wrapper or redirect the entry to another command. The wrapper
-# is delivered by OFF-1892 at that path and validates the command grammar
-# itself, because this entry lets qa-operator invoke it directly through sudo.
-Defaults:qa-operator env_reset, !setenv
+# writer wrapper at the one path below; the entry has no wildcards, so it
+# cannot be redirected to another command. For qa-operator sudo resets the
+# environment (env_reset), the caller cannot set variables (no SETENV tag,
+# !setenv) and !env_keep disables the env_keep list, so sudo forwards no
+# caller variable through env_keep. sudo's built-in env_check set (LANG, LC_*,
+# TERM and friends) is still checked, so a direct sudo invocation can still
+# carry those variables: the dispatcher therefore scrubs its environment
+# before the handoff (exec under env -i), and the wrapper (OFF-1892) must not
+# trust its environment - it scrubs it the way qa-lib.sh does - and validates
+# the command grammar itself, because this entry lets qa-operator invoke the
+# wrapper directly through sudo.
+Defaults:qa-operator env_reset, !setenv, !env_keep
 qa-operator ALL=(root) NOPASSWD: /usr/local/sbin/qa-operator-write

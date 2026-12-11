@@ -89,8 +89,11 @@ case ${words[0]} in
               esac
               ;;
             6)
-              [ "${words[4]}" = "--env" ] || refuse "refusing: unknown flag ${words[4]:0:64}"
-              env_ok "${words[5]}" || refuse 'refusing: --env takes dev or devstage'
+              case ${words[4]} in
+                --env) env_ok "${words[5]}" || refuse 'refusing: --env takes dev or devstage' ;;
+                -*) refuse "refusing: unknown flag ${words[4]:0:64}" ;;
+                *) refuse 'refusing: too many arguments' ;;
+              esac
               ;;
             *) refuse 'refusing: too many arguments' ;;
           esac
@@ -129,7 +132,8 @@ case ${words[0]} in
     pos_ok "${words[1]}" id || refuse 'refusing: invalid tenantId'
     if [ "$n" -ge 3 ]; then
       [ "${words[2]}" = "--env" ] || refuse "refusing: ${words[0]} takes only [--env dev|devstage]"
-      [ "$n" -eq 4 ] || refuse 'refusing: --env takes a value after it'
+      [ "$n" -ge 4 ] || refuse 'refusing: --env takes a value after it'
+      [ "$n" -le 4 ] || refuse 'refusing: too many arguments'
       env_ok "${words[3]}" || refuse 'refusing: --env takes dev or devstage'
     fi
     ;;
@@ -137,4 +141,10 @@ case ${words[0]} in
 esac
 
 # --- hand the validated words to the writer wrapper ---------------------------
-exec "$QA_SUDO" --non-interactive -- "$QA_OPERATOR_WRITE" "${words[@]}"
+# Scrub the environment before the handoff: sudo's env_reset still checks its
+# built-in env_check set (LANG, LC_*, TERM and friends) against the caller's
+# environment, so the handoff re-execs under env -i, the way qa-lib.sh does.
+# -u root names the target account explicitly, matching the (root) sudoers
+# entry. The wrapper (OFF-1892) must not trust its environment either, because
+# the sudoers entry lets qa-operator invoke it directly through sudo.
+exec /usr/bin/env -i "$QA_SUDO" --non-interactive -u root -- "$QA_OPERATOR_WRITE" "${words[@]}"

@@ -420,7 +420,9 @@
   ansible.builtin.user:
     name: "{{ qa_operator_user }}"
     shell: /usr/local/sbin/qa-operator-dispatcher
-    create_home: true
+    # No home directory: the account is dispatcher-only and never needs one,
+    # so it gets no writable home to persist state in.
+    create_home: false
     groups: ""
     append: false
 

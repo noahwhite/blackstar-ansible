@@ -102,7 +102,15 @@ class DispatcherCase(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0, f"dispatcher accepted {args!r}: {res.stdout!r}")
         self.assertEqual(self.calls(), [], f"dispatcher executed something for {args!r}")
         self.assertNotIn("bash", res.stdout)
-        self.assertNotIn("bash", res.stderr)
+        # The refusal is the dispatcher's own single prefixed line; a shell that
+        # started would say so in its own form (bash: ..., line N: ...), and the
+        # dispatcher legitimately refuses commands whose name may be "bash".
+        self.assertTrue(
+            res.stderr.startswith("qa-operator-dispatcher: ")
+            and len(res.stderr.splitlines()) == 1,
+            f"stderr is not one dispatcher refusal line for {args!r}: {res.stderr!r}",
+        )
+        self.assertNotRegex(res.stderr, r"^bash: |line \d+: ")
         return res
 
     def assert_handoff(self, words):
@@ -112,7 +120,9 @@ class DispatcherCase(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         calls = self.calls()
         self.assertEqual(len(calls), 1, calls)
-        self.assertEqual(calls[0], ["sudo", "--non-interactive", "--", WRAPPER_PATH, *words])
+        self.assertEqual(
+            calls[0], ["sudo", "--non-interactive", "-u", "root", "--", WRAPPER_PATH, *words]
+        )
         self.assertIn("stub-sudo-ok", res.stdout)
 
 
@@ -182,6 +192,11 @@ class DispatcherGrammarAccepts(DispatcherCase):
         self.assert_handoff(["cell-create", "small-1", "home"])
         self.assert_handoff(["cell-create", "small-1", "home", "--env", "dev"])
 
+    def test_cell_create_with_size_and_env(self):
+        # The six-word form: cell-create <shape> <jurisdiction> <size> --env dev|devstage
+        self.assert_handoff(["cell-create", "small-1", "home", "large", "--env", "dev"])
+        self.assert_handoff(["cell-create", "small-1", "home", "large", "--env", "devstage"])
+
     def test_env_values_dev_and_devstage(self):
         self.assert_handoff(["cell-create", "small-1", "home", "--env", "dev"])
         self.assert_handoff(["cell-create", "small-1", "home", "--env", "devstage"])
@@ -197,6 +212,33 @@ class DispatcherGrammarAccepts(DispatcherCase):
         # single-character arguments
         self.assert_handoff(["cell-retry", "a"])
         self.assert_handoff(["job-resume", "J"])
+
+    def test_handoff_scrubs_the_caller_environment(self):
+        # The handoff re-execs under env -i: caller-controlled variables (here
+        # LANG, which sshd's AcceptEnv lets a caller set, and a probe variable)
+        # must not reach the root wrapper through the dispatcher.
+        probe = "QA_CALLER_ENV_PROBE"
+        self.stub.write_text(
+            "#!/bin/bash\n"
+            f'if [ -n "${{{probe}:-}}" ] || [ -n "${{LANG:-}}" ]; then\n'
+            '  printf "leaked\\n"\n'
+            "else\n"
+            '  printf "stub-sudo-ok\\n"\n'
+            "fi\n"
+            "exit 0\n"
+        )
+        self.stub.chmod(0o755)
+        res = subprocess.run(
+            [str(self.dispatcher), "-c", "me"],
+            capture_output=True,
+            text=True,
+            env={"PATH": os.environ["PATH"], "LC_ALL": "C", "LANG": "en_US.UTF-8", probe: "leak"},
+            cwd=self.tmp,
+            timeout=60,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("stub-sudo-ok", res.stdout)
+        self.assertNotIn("leaked", res.stdout)
 
 
 class DispatcherGrammarRefuses(DispatcherCase):
@@ -292,6 +334,38 @@ class DispatcherGrammarRefuses(DispatcherCase):
     def test_empty_command(self):
         self.assert_refused("-c", "")
 
+    def test_cell_create_six_word_refusals(self):
+        for command in (
+            # the fifth word must be --env: a non-dash word is too many arguments
+            "cell-create small-1 home large extra1 extra2",
+            # a dash-prefixed non---env fifth word is an unknown flag
+            "cell-create small-1 home large --force dev",
+            # the sixth word must be dev or devstage
+            "cell-create small-1 home large --env prod",
+            "cell-create small-1 home large --env stage",
+            # seven words is too many
+            "cell-create small-1 home large --env dev extra",
+            "cell-create small-1 home large extra1 extra2 extra3",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused("-c", command)
+
+    def test_refusal_messages_distinguish_the_faults(self):
+        # A missing --env value, a misplaced --env and extra trailing arguments
+        # are different faults and must not share one misleading message.
+        res = self.assert_refused("-c", "cell-create small-1 home large --env")
+        self.assertIn("--env takes a value after it", res.stderr)
+        res = self.assert_refused("-c", "cell-create small-1 home large extra1 extra2")
+        self.assertIn("too many arguments", res.stderr)
+        res = self.assert_refused("-c", "cell-create small-1 home large --force dev")
+        self.assertIn("unknown flag", res.stderr)
+        for command in ("tenant-deprovision", "deprovision-retry"):
+            with self.subTest(command=command):
+                res = self.assert_refused("-c", f"{command} t-77 --env")
+                self.assertIn("--env takes a value after it", res.stderr)
+                res = self.assert_refused("-c", f"{command} t-77 --env dev extra")
+                self.assertIn("too many arguments", res.stderr)
+
     def test_arguments_outside_their_character_allowlists(self):
         for command in (
             # shape/jurisdiction/size/step allow [a-z0-9_-]: uppercase, dot, dotdot refused
@@ -342,9 +416,10 @@ class DispatcherSyntax(unittest.TestCase):
             if not line.lstrip().startswith("#")
         )
         self.assertNotRegex(code, r"\beval\b")
-        # No shell invocation of any kind: the only exec'd program is the sudo constant.
+        # No shell invocation of any kind: the handoff execs env -i onto the
+        # sudo constant, which scrubs the caller's environment before sudo runs.
         self.assertNotRegex(code, r"(?m)^\s*(bash|sh|zsh|dash|ksh)\b")
-        self.assertRegex(code, r'exec\s+"\$QA_SUDO"')
+        self.assertRegex(code, r'exec\s+/usr/bin/env\s+-i\s+"\$QA_SUDO"')
 
 
 class Sudoers(unittest.TestCase):
@@ -373,8 +448,18 @@ class Sudoers(unittest.TestCase):
         self.assertIn("QA_SUDO=/usr/bin/sudo", text)
 
     def test_environment_is_reset_and_never_settable(self):
-        self.assertIn("Defaults:qa-operator env_reset, !setenv", self.rules)
-        self.assertNotRegex("\n".join(self.rules), r"SETENV|env_keep|\*|\?|ALL\s+ALL|\(ALL")
+        # env_reset + !setenv + !env_keep: sudo resets the environment, the
+        # caller cannot set variables, and the env_keep list is disabled, so
+        # sudo forwards no caller variable through env_keep. sudo's built-in
+        # env_check set (LANG, LC_*, TERM and friends) is still checked, which
+        # is why the dispatcher scrubs its environment before the handoff.
+        self.assertIn("Defaults:qa-operator env_reset, !setenv, !env_keep", self.rules)
+        defaults = [r for r in self.rules if r.startswith("Defaults")]
+        self.assertEqual(defaults, ["Defaults:qa-operator env_reset, !setenv, !env_keep"])
+        # No SETENV tag, no wildcards, no broad grant; env_keep may appear only
+        # in the negated !env_keep form pinned above.
+        self.assertNotRegex("\n".join(self.rules), r"SETENV|\*|\?|ALL\s+ALL|\(ALL")
+        self.assertNotRegex("\n".join(self.rules), r"(?<![!])\benv_keep\b")
 
     def test_the_qa_account_sudoers_file_is_unchanged(self):
         # The writer account gets its own file; the probe account's entry is untouched.
@@ -400,6 +485,10 @@ class RoleTasks(unittest.TestCase):
         self.assertEqual(user["shell"], "/usr/local/sbin/qa-operator-dispatcher")
         self.assertEqual(user["groups"], "")
         self.assertIs(user["append"], False)
+        # The dispatcher-only account gets no home directory: a writable home
+        # would be state it never needs, and the dispatcher, the sudoers entry
+        # and the wrapper are all absolute root-owned paths.
+        self.assertIs(user["create_home"], False)
         self.assertEqual(self.defaults["qa_operator_user"], "qa-operator")
         # The sudoers file carries the name literally, so the override assertion pins it.
         a = self.task("Refuse overrides the static QA wrapper files cannot follow")["ansible.builtin.assert"]
@@ -448,18 +537,34 @@ class RoleTasks(unittest.TestCase):
         self.assertEqual((f["path"], f["state"], f["owner"], f["group"], f["mode"]),
                          ("/etc/officina-qa", "directory", "root", "root", "0700"))
         self.assertNotIn("recurse", f)
-        # Every task's file and command locations are scanned, not only the
-        # three file modules: any other task touching /etc/officina-qa would
-        # weaken the root-only guarantee AC3 relies on.
-        for t in self.tasks:
+        # Every task's every string is scanned, not only the top-level dict
+        # args of the file modules: tasks nested in block/rescue/always, argv
+        # lists, free-form command strings and any other key would all be
+        # skipped by a shallower scan, and any other task touching
+        # /etc/officina-qa would weaken the root-only guarantee AC3 relies on.
+        def walk(tasks):
+            for t in tasks:
+                yield t
+                for key in ("block", "rescue", "always"):
+                    nested = t.get(key)
+                    if isinstance(nested, list):
+                        yield from walk(nested)
+
+        def strings(value):
+            if isinstance(value, str):
+                yield value
+            elif isinstance(value, dict):
+                for v in value.values():
+                    yield from strings(v)
+            elif isinstance(value, list):
+                for v in value:
+                    yield from strings(v)
+
+        for t in walk(self.tasks):
             if t.get("name") == "Restrict the QA credential directory to root":
                 continue
-            for module_args in t.values():
-                if not isinstance(module_args, dict):
-                    continue
-                for key in ("path", "dest", "src", "cmd"):
-                    value = str(module_args.get(key, ""))
-                    self.assertFalse(value.startswith("/etc/officina-qa"), t.get("name"))
+            for value in strings(t):
+                self.assertNotIn("/etc/officina-qa", value, t.get("name"))
 
     def test_no_task_grants_qa_operator_anything_else(self):
         # No file task, no cron, no key: the only qa-operator artifacts are the
