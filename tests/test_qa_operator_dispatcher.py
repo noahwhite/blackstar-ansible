@@ -568,7 +568,7 @@ class RoleTasks(unittest.TestCase):
 
     def test_no_task_grants_qa_operator_anything_else(self):
         # No file task, no cron, no key: the only qa-operator artifacts are the
-        # dispatcher, the sudoers entry and the account itself.
+        # dispatcher, the writer wrapper, the sudoers entry and the account itself.
         for t in self.tasks:
             blob = yaml.dump(t)
             if "qa_operator" in blob or "qa-operator" in blob:
@@ -578,6 +578,7 @@ class RoleTasks(unittest.TestCase):
                         "Refuse overrides the static QA wrapper files cannot follow",
                         "Create the unprivileged qa-operator writer account",
                         "Install the qa-operator dispatcher",
+                        "Install the qa-operator writer wrapper",
                         "Install the qa-operator sudoers entries",
                     ),
                     t.get("name"),

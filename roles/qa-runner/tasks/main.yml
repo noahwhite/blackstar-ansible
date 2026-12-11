@@ -403,15 +403,26 @@
 # it into words without eval or a shell, refuses everything outside the
 # allowlisted grammar, and hands the validated words to the root-owned writer
 # wrapper through its one sudoers entry. qa-operator is in no sudo or docker
-# group. The wrapper itself is delivered by OFF-1892 at the path the sudoers
-# entry names; /etc/officina-qa stays root-only, so the account cannot reach
-# the runner's QA credential directory.
+# group. The writer wrapper (OFF-1892) sits at the path the sudoers entry
+# names; /etc/officina-qa stays root-only, so the account cannot reach the
+# runner's QA credential directory.
 # The dispatcher is installed before the account that names it as its login
 # shell, so a failed converge never leaves the account with a missing shell.
 - name: Install the qa-operator dispatcher
   ansible.builtin.copy:
     src: qa-operator-dispatcher
     dest: /usr/local/sbin/qa-operator-dispatcher
+    owner: root
+    group: root
+    mode: "0755"
+
+# The one program the qa-operator sudoers entry grants. It sources the QA
+# wrapper library installed above for its environment scrub and validates the
+# command grammar itself.
+- name: Install the qa-operator writer wrapper
+  ansible.builtin.copy:
+    src: qa-operator-write
+    dest: /usr/local/sbin/qa-operator-write
     owner: root
     group: root
     mode: "0755"

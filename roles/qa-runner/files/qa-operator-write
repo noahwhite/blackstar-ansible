@@ -1,0 +1,120 @@
+#!/bin/bash -p
+# qa-operator-write (OFF-1892): the QA writer wrapper behind the qa-operator dispatcher.
+#
+# Runs as root through the single qa-operator sudoers entry
+# (/etc/sudoers.d/officina-qa-operator). The dispatcher hands it the validated
+# command with one argv word per command word:
+#   sudo --non-interactive -u root -- /usr/local/sbin/qa-operator-write <word>...
+# It trusts neither its environment nor its caller: the QA wrapper library
+# scrubs the environment before anything else runs, and the grammar below is
+# validated again here, stricter than the dispatcher, without eval or a shell.
+#
+# Grammar (flags come after the positionals):
+#   me
+#   cell-create <shape> <jurisdiction> [size] [--env dev|devstage]
+#   cell-retry <host>
+#   cell-delete-failed <host> --remove-backups|--keep-backups
+#   cell-remove <host> --remove-backups|--keep-backups
+#   job-resume <jobId>
+#   qa-cancel-run <jobId> <step>
+#   tenant-deprovision <tenantId> [--env dev|devstage]
+#   deprovision-retry <tenantId> [--env dev|devstage]
+# --env takes the next word, dev or devstage, at most once. Exactly one of
+# --remove-backups and --keep-backups is required where the command takes them.
+#
+# Exit status: 1 refused (one "refusing:" line on stderr, before any lookup or
+# request); 3 a valid command, for which no request is sent.
+QA_LIB=/usr/local/lib/officina-qa/qa-lib.sh
+# shellcheck source=qa-lib.sh
+. "$QA_LIB" || exit 1
+qa_clean_env
+# Byte-wise matching for the allowlists below; not exported to any child.
+LC_ALL=C
+
+# A refusal never echoes the rejected word, which may carry control characters.
+refuse() {
+  qa_die "refusing: $1"
+}
+
+# Per-argument allowlists; none lets a word start with '-'.
+QA_SLUG='^[a-z0-9][a-z0-9_-]{0,63}$'
+QA_HOST='^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$'
+QA_ID='^[A-Za-z0-9][A-Za-z0-9-]{0,63}$'
+
+[ "$#" -gt 0 ] || refuse "no command"
+
+# Every word: non-empty, only command-word characters, no '..'. This refuses
+# whitespace, control and non-ASCII bytes, quotes, backslashes, shell
+# metacharacters, '/', '?', '#' and '=' (so --env=dev) before any parsing.
+for word in "$@"; do
+  [ -n "$word" ] || refuse "empty argument"
+  [[ $word =~ ^[A-Za-z0-9._-]+$ ]] || refuse "character outside the allowlist"
+  [[ $word != *..* ]] || refuse "'..' in an argument"
+done
+
+cmd=$1
+shift
+# positional kinds, an optional trailing positional kind, and the flag set
+optional=
+flags=none
+case "$cmd" in
+  me) kinds=() ;;
+  cell-create) kinds=(slug slug) optional=slug flags=env ;;
+  cell-retry) kinds=(host) ;;
+  cell-delete-failed | cell-remove) kinds=(host) flags=backups ;;
+  job-resume) kinds=(id) ;;
+  qa-cancel-run) kinds=(id slug) ;;
+  tenant-deprovision | deprovision-retry) kinds=(id) flags=env ;;
+  *) refuse "unknown command" ;;
+esac
+
+args=("$@")
+count=${#args[@]}
+i=0
+# Positionals run up to the first dash-prefixed word.
+while [ "$i" -lt "$count" ] && [[ ${args[i]} != -* ]]; do
+  i=$((i + 1))
+done
+max=${#kinds[@]}
+[ -z "$optional" ] || max=$((max + 1))
+[ "$i" -ge "${#kinds[@]}" ] || refuse "$cmd: too few arguments"
+[ "$i" -le "$max" ] || refuse "$cmd: too many arguments"
+[ "$i" -eq "${#kinds[@]}" ] || kinds+=("$optional")
+for ((p = 0; p < i; p++)); do
+  case "${kinds[p]}" in
+    slug) pattern=$QA_SLUG ;;
+    host) pattern=$QA_HOST ;;
+    id) pattern=$QA_ID ;;
+  esac
+  [[ ${args[p]} =~ $pattern ]] || refuse "$cmd: argument $((p + 1)) is outside its <${kinds[p]}> allowlist"
+done
+
+env=
+backups=
+while [ "$i" -lt "$count" ]; do
+  flag=${args[i]}
+  i=$((i + 1))
+  case "$flag" in
+    --env)
+      [ "$flags" = env ] || refuse "$cmd does not take --env"
+      [ -z "$env" ] || refuse "--env given twice"
+      [ "$i" -lt "$count" ] || refuse "--env takes a value after it"
+      case "${args[i]}" in
+        dev | devstage) env=${args[i]} ;;
+        *) refuse "--env must be dev or devstage" ;;
+      esac
+      i=$((i + 1))
+      ;;
+    --remove-backups | --keep-backups)
+      [ "$flags" = backups ] || refuse "$cmd does not take $flag"
+      [ -z "$backups" ] || refuse "--remove-backups and --keep-backups: exactly one, once"
+      backups=$flag
+      ;;
+    -*) refuse "unknown flag" ;;
+    *) refuse "$cmd: positional argument after a flag" ;;
+  esac
+done
+[ "$flags" != backups ] || [ -n "$backups" ] || refuse "$cmd needs --remove-backups or --keep-backups"
+
+printf '%s: %s: accepted; no request is sent\n' "${0##*/}" "$cmd" >&2
+exit 3
