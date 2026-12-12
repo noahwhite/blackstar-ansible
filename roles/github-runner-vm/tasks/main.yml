@@ -4,14 +4,45 @@
 - name: Assert the officina tailscale auth key was supplied
   ansible.builtin.assert:
     that:
-      - officina_ci_tailscale_authkey | length > 0
+      # A Tailscale auth key (tskey-, then letters, digits and dashes) and
+      # nothing else: a stray newline, quote, backslash or % would break the
+      # snippet's YAML or the unit's ExecStart line.
+      - officina_ci_tailscale_authkey is string
+      - officina_ci_tailscale_authkey is match('^tskey-[A-Za-z0-9-]+$')
+      - officina_ci_tailscale_authkey.split() == [officina_ci_tailscale_authkey]
     fail_msg: >-
-      officina_ci_tailscale_authkey is empty. Supply the reusable, ephemeral
+      officina_ci_tailscale_authkey is empty or malformed (it must be one Tailscale
+      auth key, tskey- then letters, digits and dashes). Supply the reusable, ephemeral
       tag:officina-ci auth key from officina BWS (the same key the Hetzner
       runners use, rotated on Tailscale's 90-day cycle) via --extra-vars.
       OFF-904: the guest re-runs `tailscale up` with this key on every boot to
       recover from a tailnet reap, so the key must stay valid. Never commit it.
     quiet: true
+
+# OFF-1896: a runner that names its own key variable (the QA runner, VM 8006)
+# enrolls with that key only. Refuse an empty one here, before any snippet is
+# written, instead of rendering an empty or shared key into its unit. The label
+# keeps the loop item out of the output; the item holds the variable's name,
+# and assert prints no evaluated value.
+- name: Assert each runner VM's own tailscale auth key was supplied
+  ansible.builtin.assert:
+    that:
+      - item.tailscale_authkey_var != 'officina_ci_tailscale_authkey'
+      - lookup('ansible.builtin.vars', item.tailscale_authkey_var, default='') is string
+      - lookup('ansible.builtin.vars', item.tailscale_authkey_var, default='') is match('^tskey-[A-Za-z0-9-]+$')
+      - >-
+        lookup('ansible.builtin.vars', item.tailscale_authkey_var, default='').split()
+        == [lookup('ansible.builtin.vars', item.tailscale_authkey_var, default='')]
+    fail_msg: >-
+      {{ item.tailscale_authkey_var }} is empty or malformed (it must be one Tailscale
+      auth key, tskey- then letters, digits and dashes), so {{ item.name }} cannot
+      enroll; the entry must not name the shared key variable. Supply that VM's
+      own tailscale auth key from officina BWS via --extra-vars. It never falls
+      back to the shared key. Never commit it.
+    quiet: true
+  loop: "{{ runner_vms | selectattr('tailscale_authkey_var', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
 
 # =============================================================================
 # Phase A — build the Ubuntu 24.04 cloud-init template once.
@@ -117,11 +148,12 @@
   loop_control:
     label: "{{ item.name }} -> {{ item.node }}"
 
+# 0600: the snippet embeds a reusable auth key, and only root (qm) reads it.
 - name: Render the cloud-init user-data snippet on each target node
   ansible.builtin.template:
     src: user-data.yaml.j2
     dest: "{{ runner_vm_snippets_path }}/user-data-{{ item.name }}.yaml"
-    mode: "0644"
+    mode: "0600"
   delegate_to: "{{ item.node }}"
   loop: "{{ runner_vms }}"
   loop_control:

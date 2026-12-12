@@ -34,22 +34,31 @@ packages:
 
 write_files:
   # OFF-904: (re-)authenticate Tailscale on EVERY boot, not just first boot.
-  # The officina tag:officina-ci key is reusable + ephemeral, so an ephemeral
+  # The runner's auth key (the shared tag:officina-ci key, or the VM's own key
+  # when its runner_vms entry names one) is reusable + ephemeral, so an ephemeral
   # node that stays offline past the tailnet reap window is deleted server-side;
   # after a reboot tailscaled would otherwise sit in NeedsLogin and the VM would
   # be off the tailnet, breaking every `docker run --network host` step that
   # resolves scarif.<tailnet>. This oneshot re-runs `tailscale up` each boot so a
   # reaped node self-heals. `tailscale up` is idempotent: a no-op reconnect for a
   # live node, a re-registration for a reaped one - but only when --advertise-tags
-  # is passed: once the node has advertised tag:officina-ci, a bare `tailscale up`
+  # is passed: once the node has advertised its tags, a bare `tailscale up`
   # is refused ("changing settings ... requires mentioning all non-default flags")
-  # and exits non-zero, so re-passing the tag is what keeps the re-auth idempotent.
+  # and exits non-zero, so re-passing the tags is what keeps the re-auth idempotent.
   # Modeled on the officina host
   # modules' tailscale-auth.service (opentofu/modules/admin-host/templates/
   # host.bu.tftpl) but deliberately WITHOUT their first-boot-only
   # `ConditionPathExists=!/var/lib/tailscale/tailscaled.state` guard, which is
   # exactly what stopped the re-auth from firing after the reap. 0600 because the
   # unit embeds the auth key (the snippet is already node-local and no_log).
+{# OFF-1896: a runner_vms entry may name its own auth key variable
+   (tailscale_authkey_var) and tag set (tailscale_tags); the QA runner (VM 8006)
+   does, and advertises tag:officina-ci plus tag:officina-qa-runner. Every other
+   runner keeps the shared officina_ci_tailscale_authkey and
+   officina_ci_tailscale_tag. A named key variable is used as-is, never replaced
+   by the shared key: an empty one is refused by the role's precondition assert
+   before any snippet or unit is written. This Jinja comment renders to nothing,
+   so the other runners' snippets stay byte-identical. #}
   - path: /etc/systemd/system/tailscale-auth.service
     permissions: "0600"
     content: |
@@ -60,7 +69,7 @@ write_files:
 
       [Service]
       Type=oneshot
-      ExecStart=/usr/bin/tailscale up --authkey="{{ officina_ci_tailscale_authkey }}" --ssh --hostname="{{ item.name }}" --advertise-tags="{{ officina_ci_tailscale_tag }}"
+      ExecStart=/usr/bin/tailscale up --authkey="{{ lookup('ansible.builtin.vars', item.tailscale_authkey_var | default('officina_ci_tailscale_authkey')) }}" --ssh --hostname="{{ item.name }}" --advertise-tags="{{ item.tailscale_tags | default(officina_ci_tailscale_tag) }}"
       RemainAfterExit=yes
 
       [Install]
@@ -68,10 +77,10 @@ write_files:
 
 runcmd:
   - systemctl enable --now qemu-guest-agent
-  # Join the officina tailnet. The key is minted pre-tagged (tag:officina-ci),
-  # so do NOT also pass --advertise-tags. OFF-904: the `tailscale up` invocation
-  # itself lives in tailscale-auth.service (written above) so it re-runs on every
-  # boot; here we install tailscaled and enable+start that unit for first boot.
+  # Join the officina tailnet. OFF-904: the `tailscale up` invocation (with the
+  # runner's key and its --advertise-tags) lives in tailscale-auth.service
+  # (written above) so it re-runs on every boot; here we install tailscaled and
+  # enable+start that unit for first boot.
   - curl -fsSL https://tailscale.com/install.sh | sh
   - systemctl daemon-reload
   - systemctl enable --now tailscale-auth.service
