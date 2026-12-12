@@ -47,8 +47,10 @@
 
 # GitHub Actions runner VMs for officina-site CI. Opt-in only: the `never` tag
 # keeps this play out of default runs, so it fires solely with `--tags runners`
-# and the officina tailscale auth key passed via --extra-vars. Runs on the
-# cluster/template-owner node (pve05); clones are placed per runner_vms.node.
+# and the officina tailscale auth keys passed via --extra-vars: the shared key
+# and, because it renders VM 8006's snippet too, the QA runner's own key
+# (OFF-1896). Runs on the cluster/template-owner node (pve05); clones are
+# placed per runner_vms.node.
 - name: GitHub Actions runner VMs (officina CI)
   hosts: pve05.home.arpa
   tags:
@@ -56,3 +58,19 @@
     - runners
   roles:
     - github-runner-vm
+
+# OFF-1896: install the QA runner's enrollment unit (its own key, tag:officina-ci
+# plus tag:officina-qa-runner) on the EXISTING VM 8006 in place, through the
+# QEMU guest agent. Touches VM 8006 only and needs only the QA runner's key.
+# Opt-in like the runner play: it fires solely with `--tags qa-runner-unit` and
+# --extra-vars 'officina_qa_runner_tailscale_authkey={{ lookup("env","TS_QA_AUTH_KEY") }}'.
+- name: QA runner enrollment unit (VM 8006, in place)
+  hosts: pve05.home.arpa
+  tags:
+    - never
+    - qa-runner-unit
+  tasks:
+    - name: Install the QA runner's enrollment unit on the existing VM
+      ansible.builtin.import_role:
+        name: github-runner-vm
+        tasks_from: qa-runner-unit

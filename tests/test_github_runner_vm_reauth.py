@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """OFF-904 regression guard for the github-runner-vm cloud-init template.
 
-The runner VMs join Tailscale on a reusable, ephemeral tag:officina-ci key. An
+The runner VMs join Tailscale on reusable, ephemeral keys (the shared
+tag:officina-ci key, or a VM's own key such as the QA runner's, OFF-1896). An
 ephemeral node that stays offline past the tailnet reap window is deleted
 server-side; if `tailscale up` only ran on first boot, the rebooted VM would sit
 in NeedsLogin and fall off the tailnet, breaking every `docker run --network
@@ -53,11 +54,15 @@ class ReauthUnitTest(unittest.TestCase):
         )
 
     def test_unit_runs_tailscale_up_with_the_authkey(self):
+        # OFF-1896: the key is per VM - the variable a runner_vms entry names in
+        # tailscale_authkey_var, else the shared officina key. Rendered per-VM
+        # values are checked in test_github_runner_vm_qa_enrollment.py.
         self.assertRegex(
             self.text,
             r"ExecStart=/usr/bin/tailscale up[^\n]*--authkey="
+            r"[^\n]*item\.tailscale_authkey_var"
             r"[^\n]*officina_ci_tailscale_authkey",
-            "the unit must run `tailscale up` with the officina auth key",
+            "the unit must run `tailscale up` with the VM's own or the shared officina key",
         )
 
     def test_unit_reauths_with_advertise_tags(self):
@@ -65,10 +70,11 @@ class ReauthUnitTest(unittest.TestCase):
         # --advertise-tags) is refused ("changing settings ... requires
         # mentioning all non-default flags") and exits non-zero, so the re-auth
         # must re-pass the tag or a reaped node fails to self-heal on reboot.
+        # OFF-1896: the tag set is per VM (item.tailscale_tags, else the shared tag).
         self.assertRegex(
             self.text,
             r"ExecStart=/usr/bin/tailscale up[^\n]*"
-            r"--advertise-tags=[^\n]*officina_ci_tailscale_tag",
+            r"--advertise-tags=[^\n]*item\.tailscale_tags[^\n]*officina_ci_tailscale_tag",
             "the re-auth unit must pass --advertise-tags so `tailscale up` is "
             "idempotent on an already-tagged node (else the reap self-heal fails)",
         )

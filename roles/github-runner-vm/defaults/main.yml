@@ -48,8 +48,16 @@ runner_vm_ciuser: noah
 # but are environment-specific — set in host_vars or via --extra-vars.
 runner_vm_sshkeys: []
 
-# --- The single officina -> blackstar secret ---------------------------------
-# Reusable, ephemeral, pre-tagged (tag:officina-ci) tailscale auth key from
+# --- The officina -> blackstar secrets ----------------------------------------
+# Two auth keys, each passed via --extra-vars and never committed:
+#   - officina_ci_tailscale_authkey: the SHARED key every CI runner uses.
+#   - officina_qa_runner_tailscale_authkey: the QA runner's OWN key (OFF-1896).
+# A runner_vms entry names its own key variable in `tailscale_authkey_var` and
+# its own tag set in `tailscale_tags`; an entry without them uses the shared key
+# and officina_ci_tailscale_tag. Entries carry the variable NAME, never a key,
+# because loop items can reach task output.
+#
+# Shared key: reusable, ephemeral, pre-tagged (tag:officina-ci) tailscale auth key from
 # officina BWS — the same key profile the Hetzner runners use (max 90-day
 # expiry, rotated on that cadence; NOT minted-and-revoked per run). Reusable so
 # one play run enrols both VMs, and a still-valid BWS key re-enrols a rebuilt or
@@ -58,15 +66,31 @@ runner_vm_sshkeys: []
 # window. OFF-904: after such a reap the node is gone server-side, so the guest's
 # tailscale-auth.service re-runs `tailscale up` with this key on EVERY boot to
 # self-heal — which is why the key must stay valid (it is reused, not per-run).
-# REQUIRED via --extra-vars; asserted non-empty; templated into the (uncommitted,
-# node-local) snippet at run time. NEVER commit a value here.
+# REQUIRED via --extra-vars for the full runner play; asserted non-empty;
+# templated into the (uncommitted, node-local) snippet at run time. NEVER commit
+# a value here.
 officina_ci_tailscale_authkey: ""
 
-# The tailnet tag the key is minted for. tailscale-auth.service must pass this as
+# QA runner key (OFF-1896): the same key profile as the shared key (reusable,
+# ephemeral, 90-day), minted for BOTH tag:officina-ci and tag:officina-qa-runner
+# and kept in officina BWS beside the shared key. VM 8006 names it in
+# `tailscale_authkey_var`, so any run that renders VM 8006's snippet (the full
+# runner play, or the in-place qa-runner-unit path) asserts it non-empty and
+# stops before writing anything; it never falls back to the shared key.
+# NEVER commit a value here.
+officina_qa_runner_tailscale_authkey: ""
+
+# The VM the in-place qa-runner-unit path (tasks/qa-runner-unit.yml) targets.
+# That path also requires the entry to name its own key variable, so it cannot
+# install a unit on a shared-key runner.
+runner_vm_qa_vmid: 8006
+
+# The shared tailnet tag the shared key is minted for. tailscale-auth.service
+# must pass a VM's tag set (its `tailscale_tags`, else this tag) as
 # --advertise-tags on every re-auth: once a node has advertised a tag, a bare
 # `tailscale up` (no --advertise-tags) is refused with "changing settings ...
 # requires mentioning all non-default flags" and exits non-zero, so a reaped node
-# would fail to self-heal on reboot. Passing the tag makes the re-auth idempotent.
+# would fail to self-heal on reboot. Passing the tags makes the re-auth idempotent.
 officina_ci_tailscale_tag: "tag:officina-ci"
 
 # --- The runner VMs ----------------------------------------------------------
@@ -75,7 +99,10 @@ officina_ci_tailscale_tag: "tag:officina-ci"
 # Each entry: {vmid, name, node, cores, memory, disk}. Optional `storage` keys
 # the clone's target storage (default: runner_vm_storage / vm-storage). Set it
 # to a node-local storage for runners on nodes with no Ceph access (the m75q,
-# which are off the 10G cluster net) — e.g. storage: local-lvm.
+# which are off the 10G cluster net) — e.g. storage: local-lvm. Optional
+# `tailscale_authkey_var` (the NAME of the variable holding the VM's own auth
+# key) and `tailscale_tags` (comma-separated) give a VM its own enrollment;
+# without them the VM uses the shared key and tag.
 runner_vms:
   - {vmid: 8001, name: officina-runner-1, node: pve05.home.arpa, cores: 4, memory: 8192, disk: 80}
   - {vmid: 8002, name: officina-runner-2, node: pve06.home.arpa, cores: 4, memory: 8192, disk: 80}
@@ -94,4 +121,8 @@ runner_vms:
   # on dev). At enrollment it must carry a distinct `qa` runner label (officina-cicd
   # provision-runner.sh) so QA verification jobs target it and it never picks up CI
   # build jobs; the agent CLIs + Playwright/Chromium are installed on top.
-  - {vmid: 8006, name: officina-qa-runner-1, node: pve03.home.arpa, cores: 4, memory: 8192, disk: 80, storage: local-zfs}
+  # OFF-1896: it enrolls on its own key and also advertises tag:officina-qa-runner
+  # (the tailnet policy from OFF-1699), so its access can change without
+  # touching the other runners.
+  - {vmid: 8006, name: officina-qa-runner-1, node: pve03.home.arpa, cores: 4, memory: 8192, disk: 80, storage: local-zfs,
+     tailscale_authkey_var: officina_qa_runner_tailscale_authkey, tailscale_tags: "tag:officina-ci,tag:officina-qa-runner"}

@@ -13,6 +13,24 @@
       recover from a tailnet reap, so the key must stay valid. Never commit it.
     quiet: true
 
+# OFF-1896: a runner that names its own key variable (the QA runner, VM 8006)
+# enrolls with that key only. Refuse an empty one here, before any snippet is
+# written, instead of rendering an empty or shared key into its unit. The label
+# keeps the loop item out of the output; the item holds the variable's name,
+# and assert prints no evaluated value.
+- name: Assert each runner VM's own tailscale auth key was supplied
+  ansible.builtin.assert:
+    that:
+      - lookup('ansible.builtin.vars', item.tailscale_authkey_var) | length > 0
+    fail_msg: >-
+      {{ item.tailscale_authkey_var }} is empty, so {{ item.name }} would enroll
+      with no key. Supply that VM's own tailscale auth key from officina BWS via
+      --extra-vars. It never falls back to the shared key. Never commit it.
+    quiet: true
+  loop: "{{ runner_vms | selectattr('tailscale_authkey_var', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+
 # =============================================================================
 # Phase A — build the Ubuntu 24.04 cloud-init template once.
 # Guard on `qm status <id>` (rc != 0 => the template VM does not exist yet).

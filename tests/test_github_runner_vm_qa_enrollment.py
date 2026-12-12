@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""OFF-1896: the QA runner (VM 8006) enrolls on its own auth key and tag set.
+
+The github-runner-vm role renders one cloud-init snippet per runner VM, and the
+snippet writes the tailscale-auth.service enrollment unit. VM 8006
+(officina-qa-runner-1) must enroll with its own auth key and advertise both
+tag:officina-ci and tag:officina-qa-runner; every other runner keeps the shared
+key and tag:officina-ci alone. A missing QA key must stop the run before the QA
+snippet or the installed unit is written, never falling back to the shared key.
+
+The repository has no Ansible in its test environment, so these tests render the
+role's templates and evaluate its task expressions with Jinja2 the way Ansible
+does (trim_blocks, strict undefined, the `vars` and `template` lookups, and the
+`from_yaml` filter). Run with
+    python3 -m unittest discover -s tests -v
+"""
+import pathlib
+import unittest
+
+import jinja2
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROLE = ROOT / "roles" / "github-runner-vm"
+DEFAULTS = ROLE / "defaults" / "main.yml"
+MAIN_TASKS = ROLE / "tasks" / "main.yml"
+QA_TASKS = ROLE / "tasks" / "qa-runner-unit.yml"
+SITE = ROOT / "site.yml"
+
+UNIT_PATH = "/etc/systemd/system/tailscale-auth.service"
+SHARED_KEY = "tskey-auth-TEST-SHARED-0000"
+QA_KEY = "tskey-auth-TEST-QA-1111"
+QA_VMID = 8006
+QA_TAGS = "tag:officina-ci,tag:officina-qa-runner"
+
+UNIT = """\
+[Unit]
+Description=(Re-)authenticate Tailscale on every boot (OFF-904)
+After=tailscaled.service network-online.target
+Wants=tailscaled.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/tailscale up --authkey="{key}" --ssh --hostname="{name}" --advertise-tags="{tags}"
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def defaults():
+    return yaml.safe_load(DEFAULTS.read_text())
+
+
+def context(shared=SHARED_KEY, qa=QA_KEY):
+    """Role defaults overlaid with the --extra-vars an operator passes."""
+    ctx = defaults()
+    ctx["officina_ci_tailscale_authkey"] = shared
+    ctx["officina_qa_runner_tailscale_authkey"] = qa
+    return ctx
+
+
+@jinja2.pass_context
+def _lookup(ctx, kind, name):
+    if kind == "ansible.builtin.vars":
+        value = ctx.resolve_or_missing(name)
+        if value is jinja2.runtime.missing:
+            raise KeyError(f"lookup('vars'): {name} is undefined")
+        return value
+    if kind == "ansible.builtin.template":
+        return ctx.environment.get_template(name).render(ctx.get_all())
+    raise ValueError(f"unsupported lookup {kind}")
+
+
+def environment():
+    env = jinja2.Environment(
+        loader=jinja2.FileSystemLoader(str(ROLE / "templates")),
+        undefined=jinja2.StrictUndefined,
+        trim_blocks=True,
+        keep_trailing_newline=True,
+    )
+    env.globals["lookup"] = _lookup
+    env.filters["from_yaml"] = yaml.safe_load
+    return env
+
+
+def render_snippet(ctx, vm):
+    return environment().get_template("user-data.yaml.j2").render(ctx, item=vm)
+
+
+def unit_of(snippet):
+    files = yaml.safe_load(snippet)["write_files"]
+    units = [f["content"] for f in files if f["path"] == UNIT_PATH]
+    assert len(units) == 1, units
+    return units[0]
+
+
+def template_value(value, ctx):
+    """Render a task field the way Ansible templates a string argument."""
+    return environment().from_string(value).render(ctx)
+
+
+def condition(expr, ctx):
+    """Evaluate a bare Ansible conditional (assert `that`, `when`)."""
+    return bool(environment().compile_expression(expr)(**ctx))
+
+
+def native(value, ctx):
+    """Evaluate a "{{ expr }}" task field to its native value (e.g. a loop list)."""
+    text = value.strip()
+    assert text.startswith("{{") and text.endswith("}}"), value
+    return environment().compile_expression(text[2:-2])(**ctx)
+
+
+def task_index(tasks, predicate, what):
+    hits = [i for i, t in enumerate(tasks) if predicate(t)]
+    if not hits:
+        raise AssertionError(f"no task {what}")
+    return hits
+
+
+def renders_snippet(task):
+    tpl = task.get("ansible.builtin.template")
+    return bool(tpl) and tpl.get("src") == "user-data.yaml.j2"
+
+
+def vm(vmid):
+    return next(v for v in defaults()["runner_vms"] if v["vmid"] == vmid)
+
+
+class PerVmEnrollmentUnitTest(unittest.TestCase):
+    def test_qa_runner_unit_uses_its_own_key_and_both_tags(self):
+        qa = vm(QA_VMID)
+        snippet = render_snippet(context(), qa)
+        self.assertEqual(
+            unit_of(snippet),
+            UNIT.format(key=QA_KEY, name="officina-qa-runner-1", tags=QA_TAGS),
+        )
+        self.assertNotIn(SHARED_KEY, snippet, "the QA snippet must not carry the shared key")
+
+    def test_other_runner_units_keep_shared_key_and_single_tag(self):
+        others = [v for v in defaults()["runner_vms"] if v["vmid"] != QA_VMID]
+        self.assertEqual(len(others), 7)
+        for other in others:
+            with self.subTest(vm=other["name"]):
+                snippet = render_snippet(context(), other)
+                self.assertEqual(
+                    unit_of(snippet),
+                    UNIT.format(key=SHARED_KEY, name=other["name"], tags="tag:officina-ci"),
+                )
+                self.assertNotIn(QA_KEY, snippet)
+
+    def test_missing_qa_key_never_falls_back_to_the_shared_key(self):
+        snippet = render_snippet(context(qa=""), vm(QA_VMID))
+        self.assertNotIn(SHARED_KEY, snippet)
+        self.assertIn('--authkey=""', unit_of(snippet))
+
+    def test_committed_defaults_hold_no_key_value(self):
+        d = defaults()
+        self.assertEqual(d["officina_ci_tailscale_authkey"], "")
+        self.assertEqual(d["officina_qa_runner_tailscale_authkey"], "")
+        self.assertNotIn("tskey-", DEFAULTS.read_text())
+
+    def test_runner_vm_entries_name_the_key_variable_not_its_value(self):
+        # Loop items reach task output (labels aside, -v prints them), so a
+        # runner_vms entry may carry the NAME of its key variable, never a key.
+        for entry in defaults()["runner_vms"]:
+            with self.subTest(vm=entry["name"]):
+                for field, value in entry.items():
+                    self.assertNotIn("{{", str(value), f"{field} must not template a value in")
+                    self.assertNotIn("tskey-", str(value))
+        self.assertEqual(
+            vm(QA_VMID)["tailscale_authkey_var"], "officina_qa_runner_tailscale_authkey"
+        )
+
+
+class MainPlayKeyPreconditionTest(unittest.TestCase):
+    """The full runner play renders every snippet, VM 8006's included."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tasks = yaml.safe_load(MAIN_TASKS.read_text())
+
+    def dedicated_key_asserts(self):
+        return [
+            t
+            for t in self.tasks
+            if "ansible.builtin.assert" in t and "tailscale_authkey_var" in str(t)
+        ]
+
+    def evaluate(self, task, ctx):
+        items = native(task["loop"], ctx)
+        return [
+            all(condition(c, {**ctx, "item": it}) for c in task["ansible.builtin.assert"]["that"])
+            for it in items
+        ]
+
+    def test_dedicated_key_assert_runs_before_any_snippet_is_written(self):
+        asserts = task_index(self.tasks, lambda t: t in self.dedicated_key_asserts(), "asserting dedicated keys")
+        renders = task_index(self.tasks, renders_snippet, "rendering the snippet")
+        self.assertLess(max(asserts), min(renders))
+
+    def test_dedicated_key_assert_fails_without_the_qa_key(self):
+        (task,) = self.dedicated_key_asserts()
+        self.assertEqual(self.evaluate(task, context(qa="")), [False])
+        self.assertEqual(self.evaluate(task, context()), [True])
+
+    def test_dedicated_key_assert_loop_label_hides_the_item(self):
+        (task,) = self.dedicated_key_asserts()
+        self.assertEqual(task["loop_control"]["label"], "{{ item.name }}")
+
+    def test_snippet_render_is_no_log(self):
+        for i in task_index(self.tasks, renders_snippet, "rendering the snippet"):
+            self.assertIs(self.tasks[i].get("no_log"), True)
+
+
+def installs_unit(task):
+    cmd = task.get("ansible.builtin.command")
+    return isinstance(cmd, dict) and "guest" in cmd.get("argv", []) and "stdin" in cmd
+
+
+class QaRunnerInPlaceUnitPathTest(unittest.TestCase):
+    """tasks/qa-runner-unit.yml installs VM 8006's unit on the existing VM."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tasks = yaml.safe_load(QA_TASKS.read_text())
+
+    def selection(self, ctx):
+        (task,) = [t for t in self.tasks if "ansible.builtin.set_fact" in t]
+        ((name, value),) = task["ansible.builtin.set_fact"].items()
+        return name, native(value, ctx)
+
+    def preconditions(self):
+        return [t for t in self.tasks if "ansible.builtin.assert" in t]
+
+    def holds(self, ctx):
+        name, selected = self.selection(ctx)
+        ctx = {**ctx, name: selected}
+        return all(
+            condition(c, ctx)
+            for t in self.preconditions()
+            for c in t["ansible.builtin.assert"]["that"]
+        )
+
+    def test_selects_only_vm_8006(self):
+        _, selected = self.selection(context())
+        self.assertEqual(selected, [vm(QA_VMID)])
+
+    def test_every_write_loops_over_the_selection_only(self):
+        name, _ = self.selection(context())
+        writes = [t for t in self.tasks if renders_snippet(t) or installs_unit(t)]
+        self.assertEqual(len(writes), 2, "one snippet render and one unit install")
+        for task in writes:
+            self.assertEqual(task["loop"], "{{ " + name + " }}")
+            self.assertEqual(task["delegate_to"], "{{ item.node }}")
+            self.assertIs(task.get("no_log"), True, task["name"])
+
+    def test_preconditions_run_before_any_write(self):
+        checks = task_index(self.tasks, lambda t: "ansible.builtin.assert" in t, "asserting")
+        writes = task_index(self.tasks, lambda t: renders_snippet(t) or installs_unit(t), "writing")
+        selects = task_index(self.tasks, lambda t: "ansible.builtin.set_fact" in t, "selecting")
+        self.assertLess(max(selects), min(checks))
+        self.assertLess(max(checks), min(writes))
+
+    def test_preconditions_refuse_a_missing_qa_key(self):
+        self.assertTrue(self.holds(context()))
+        self.assertFalse(self.holds(context(qa="")))
+        # The shared key is neither needed nor a substitute on this path.
+        self.assertTrue(self.holds(context(shared="")))
+        self.assertFalse(self.holds(context(shared=SHARED_KEY, qa="")))
+
+    def test_preconditions_refuse_a_shared_key_runner(self):
+        ctx = context()
+        ctx["runner_vm_qa_vmid"] = 8001
+        self.assertFalse(self.holds(ctx), "the path must not install a unit on a shared-key runner")
+
+    def test_installed_unit_is_the_snippet_unit_with_the_qa_key(self):
+        (task,) = [t for t in self.tasks if installs_unit(t)]
+        cmd = task["ansible.builtin.command"]
+        ctx = {**context(), "item": vm(QA_VMID)}
+        stdin = template_value(cmd["stdin"], ctx)
+        expected = UNIT.format(key=QA_KEY, name="officina-qa-runner-1", tags=QA_TAGS)
+        self.assertEqual(stdin, expected)
+        self.assertEqual(stdin, unit_of(render_snippet(context(), vm(QA_VMID))))
+        self.assertIs(cmd.get("stdin_add_newline"), False)
+        argv = [template_value(str(a), ctx) for a in cmd["argv"]]
+        self.assertEqual(argv[:4], ["qm", "guest", "exec", str(QA_VMID)])
+        self.assertIn("--pass-stdin", argv)
+        # The key travels on stdin only, never in argv.
+        self.assertNotIn(QA_KEY, " ".join(argv))
+
+    def test_guest_script_writes_the_unit_owner_only_and_enables_it(self):
+        (task,) = [t for t in self.tasks if installs_unit(t)]
+        argv = task["ansible.builtin.command"]["argv"]
+        script = template_value(argv[-1], {**context(), "item": vm(QA_VMID)})
+        self.assertIn("umask 077", script)
+        self.assertIn(UNIT_PATH, script)
+        self.assertIn("systemctl daemon-reload", script)
+        self.assertIn("systemctl enable tailscale-auth.service", script)
+
+
+class SitePlaybookTest(unittest.TestCase):
+    def test_qa_runner_unit_play_is_opt_in_and_imports_the_path(self):
+        plays = yaml.safe_load(SITE.read_text())
+        (play,) = [
+            p
+            for p in plays
+            if any(
+                t.get("ansible.builtin.import_role", {}).get("tasks_from") == "qa-runner-unit"
+                for t in p.get("tasks", [])
+            )
+        ]
+        self.assertIn("never", play["tags"])
+        self.assertIn("qa-runner-unit", play["tags"])
+        self.assertNotIn("runners", play["tags"])
+        self.assertEqual(play["hosts"], "pve05.home.arpa")
+
+
+if __name__ == "__main__":
+    unittest.main()

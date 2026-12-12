@@ -1,0 +1,107 @@
+# =============================================================================
+# OFF-1896 — install the QA runner's enrollment unit on the EXISTING VM 8006.
+#
+# cloud-init writes tailscale-auth.service only at VM creation, so the QA
+# runner's own auth key and tag set reach VM 8006 only through this path (or a
+# rebuild). It touches VM 8006 alone: no clone, no CPU reconcile, no other
+# runner's snippet. It is opt-in (site.yml, `--tags qa-runner-unit`).
+#
+# It refreshes VM 8006's node-local snippet (so a later rebuild enrolls the
+# same way) and writes the unit cloud-init would write into the running guest
+# through the QEMU guest agent. The unit's content is taken from the rendered
+# snippet, so the two never diverge. The key travels on stdin, never in argv,
+# and every task that carries it is no_log.
+#
+# It installs and enables the unit; it does not run it. The unit takes effect
+# at the next boot, or when the operator re-enrolls the node (OFF-1914).
+# =============================================================================
+- name: Select the QA runner VM
+  ansible.builtin.set_fact:
+    runner_vm_qa: "{{ runner_vms | selectattr('vmid', 'equalto', runner_vm_qa_vmid | int) | list }}"
+
+- name: Assert the QA runner has its own tailscale auth key, supplied
+  ansible.builtin.assert:
+    that:
+      - runner_vm_qa | length == 1
+      - runner_vm_qa[0].tailscale_authkey_var is defined
+      - lookup('ansible.builtin.vars', runner_vm_qa[0].tailscale_authkey_var) | length > 0
+    fail_msg: >-
+      VM {{ runner_vm_qa_vmid }} must be one runner_vms entry that names its own
+      key variable (tailscale_authkey_var), and that variable must be supplied
+      via --extra-vars from officina BWS. This path never falls back to the
+      shared key. Nothing was written.
+    quiet: true
+
+- name: Render the QA runner's cloud-init user-data snippet
+  ansible.builtin.template:
+    src: user-data.yaml.j2
+    dest: "{{ runner_vm_snippets_path }}/user-data-{{ item.name }}.yaml"
+    mode: "0644"
+  delegate_to: "{{ item.node }}"
+  loop: "{{ runner_vm_qa }}"
+  loop_control:
+    label: "{{ item.name }} -> {{ item.node }}"
+  # The rendered snippet embeds the tailscale auth key — keep it out of task output.
+  no_log: true
+
+# The guest script writes the unit owner-only (as cloud-init does, 0600), swaps
+# it in only when it changed, then reloads systemd and keeps the unit enabled.
+# It prints "changed" or "unchanged" and never echoes the unit.
+- name: Install the QA runner's enrollment unit on the existing VM
+  ansible.builtin.command:
+    argv:
+      - qm
+      - guest
+      - exec
+      - "{{ item.vmid }}"
+      - --pass-stdin
+      - "1"
+      - --timeout
+      - "60"
+      - --
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        umask 077
+        unit=/etc/systemd/system/tailscale-auth.service
+        cat > "$unit.new"
+        if cmp -s "$unit.new" "$unit"; then
+          rm -f "$unit.new"
+          echo unchanged
+        else
+          mv -f "$unit.new" "$unit"
+          echo changed
+        fi
+        systemctl daemon-reload
+        systemctl enable tailscale-auth.service
+    stdin: >-
+      {{ (lookup('ansible.builtin.template', 'user-data.yaml.j2') | from_yaml).write_files
+         | selectattr('path', 'equalto', '/etc/systemd/system/tailscale-auth.service')
+         | map(attribute='content') | first }}
+    stdin_add_newline: false
+  delegate_to: "{{ item.node }}"
+  loop: "{{ runner_vm_qa }}"
+  loop_control:
+    label: "{{ item.name }} ({{ item.vmid }})"
+  register: runner_vm_qa_unit
+  changed_when: >-
+    runner_vm_qa_unit.rc == 0
+    and ((runner_vm_qa_unit.stdout | from_json)['out-data'] | default('')).startswith('changed')
+  # Judged by the next task, which reports the failure without the key.
+  failed_when: false
+  # The task's arguments carry the key (stdin).
+  no_log: true
+
+- name: Fail when the in-place unit install did not succeed
+  ansible.builtin.fail:
+    msg: >-
+      Installing the enrollment unit on VM {{ runner_vm_qa_vmid }} failed:
+      qm exit {{ runner_vm_qa_install.rc }}, qm stderr
+      "{{ runner_vm_qa_install.stderr | default('') }}", guest result
+      "{{ runner_vm_qa_install.stdout | default('') }}".
+  vars:
+    runner_vm_qa_install: "{{ runner_vm_qa_unit.results | first }}"
+  when: >-
+    runner_vm_qa_install.rc != 0
+    or (runner_vm_qa_install.stdout | from_json).exitcode | default(1) != 0
