@@ -4,13 +4,15 @@
 - name: Assert the officina tailscale auth key was supplied
   ansible.builtin.assert:
     that:
-      # One non-empty token with no whitespace or newline: a stray newline would
-      # break the snippet's YAML and the unit's ExecStart line.
+      # A Tailscale auth key (tskey-, then letters, digits and dashes) and
+      # nothing else: a stray newline, quote, backslash or % would break the
+      # snippet's YAML or the unit's ExecStart line.
       - officina_ci_tailscale_authkey is string
+      - officina_ci_tailscale_authkey is match('^tskey-[A-Za-z0-9-]+$')
       - officina_ci_tailscale_authkey.split() == [officina_ci_tailscale_authkey]
     fail_msg: >-
-      officina_ci_tailscale_authkey is empty or malformed (it must be a single
-      token with no whitespace or newline). Supply the reusable, ephemeral
+      officina_ci_tailscale_authkey is empty or malformed (it must be one Tailscale
+      auth key, tskey- then letters, digits and dashes). Supply the reusable, ephemeral
       tag:officina-ci auth key from officina BWS (the same key the Hetzner
       runners use, rotated on Tailscale's 90-day cycle) via --extra-vars.
       OFF-904: the guest re-runs `tailscale up` with this key on every boot to
@@ -25,14 +27,18 @@
 - name: Assert each runner VM's own tailscale auth key was supplied
   ansible.builtin.assert:
     that:
-      - lookup('ansible.builtin.vars', item.tailscale_authkey_var) is string
+      - item.tailscale_authkey_var != 'officina_ci_tailscale_authkey'
+      - lookup('ansible.builtin.vars', item.tailscale_authkey_var, default='') is string
+      - lookup('ansible.builtin.vars', item.tailscale_authkey_var, default='') is match('^tskey-[A-Za-z0-9-]+$')
       - >-
-        lookup('ansible.builtin.vars', item.tailscale_authkey_var).split()
-        == [lookup('ansible.builtin.vars', item.tailscale_authkey_var)]
+        lookup('ansible.builtin.vars', item.tailscale_authkey_var, default='').split()
+        == [lookup('ansible.builtin.vars', item.tailscale_authkey_var, default='')]
     fail_msg: >-
-      {{ item.tailscale_authkey_var }} is empty or malformed (it must be a single
-      token with no whitespace or newline), so {{ item.name }} cannot enroll. Supply that VM's own tailscale auth key from officina BWS via
-      --extra-vars. It never falls back to the shared key. Never commit it.
+      {{ item.tailscale_authkey_var }} is empty or malformed (it must be one Tailscale
+      auth key, tskey- then letters, digits and dashes), so {{ item.name }} cannot
+      enroll; the entry must not name the shared key variable. Supply that VM's
+      own tailscale auth key from officina BWS via --extra-vars. It never falls
+      back to the shared key. Never commit it.
     quiet: true
   loop: "{{ runner_vms | selectattr('tailscale_authkey_var', 'defined') | list }}"
   loop_control:

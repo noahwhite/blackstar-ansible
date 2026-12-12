@@ -25,18 +25,20 @@
       - runner_vm_qa | length == 1
       - runner_vm_qa[0].tailscale_authkey_var is defined
       - runner_vm_qa[0].tailscale_authkey_var != 'officina_ci_tailscale_authkey'
-      # One non-empty token with no whitespace or newline: a stray newline would
-      # break the snippet's YAML and the unit's ExecStart line.
-      - lookup('ansible.builtin.vars', runner_vm_qa[0].tailscale_authkey_var) is string
+      # A Tailscale auth key (tskey-, then letters, digits and dashes) and
+      # nothing else: a stray newline, quote, backslash or % would break the
+      # snippet's YAML or the unit's ExecStart line.
+      - lookup('ansible.builtin.vars', runner_vm_qa[0].tailscale_authkey_var, default='') is string
+      - lookup('ansible.builtin.vars', runner_vm_qa[0].tailscale_authkey_var, default='') is match('^tskey-[A-Za-z0-9-]+$')
       - >-
-        lookup('ansible.builtin.vars', runner_vm_qa[0].tailscale_authkey_var).split()
-        == [lookup('ansible.builtin.vars', runner_vm_qa[0].tailscale_authkey_var)]
+        lookup('ansible.builtin.vars', runner_vm_qa[0].tailscale_authkey_var, default='').split()
+        == [lookup('ansible.builtin.vars', runner_vm_qa[0].tailscale_authkey_var, default='')]
     fail_msg: >-
       VM {{ runner_vm_qa_vmid }} must be one runner_vms entry that names its own
       key variable (tailscale_authkey_var, not the shared key's), and that
-      variable must be supplied via --extra-vars from officina BWS as a single
-      token with no whitespace or newline. This path never falls back to the
-      shared key. Nothing was written.
+      variable must be supplied via --extra-vars from officina BWS as one
+      Tailscale auth key (tskey- then letters, digits and dashes). This path
+      never falls back to the shared key. Nothing was written.
     quiet: true
 
 - name: Ensure the snippets directory exists on the QA runner's node
@@ -92,6 +94,7 @@
           mv -f "$unit.new" "$unit"
           status=changed
         fi
+        chmod 0600 "$unit"
         systemctl daemon-reload
         if ! systemctl is-enabled --quiet tailscale-auth.service; then
           systemctl enable tailscale-auth.service

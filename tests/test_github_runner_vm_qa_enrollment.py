@@ -11,11 +11,16 @@ snippet or the installed unit is written, never falling back to the shared key.
 The repository has no Ansible in its test environment, so these tests render the
 role's templates and evaluate its task expressions with Jinja2 the way Ansible
 does (trim_blocks, strict undefined, the `vars` and `template` lookups, and the
-`from_yaml` and `from_json` filters). Run with
+`from_yaml` and `from_json` filters, the `match` test). Run with
     python3 -m unittest discover -s tests -v
 """
 import json
+import os
 import pathlib
+import re
+import stat
+import subprocess
+import tempfile
 import unittest
 
 import jinja2
@@ -63,10 +68,12 @@ def context(shared=SHARED_KEY, qa=QA_KEY):
 
 
 @jinja2.pass_context
-def _lookup(ctx, kind, name):
+def _lookup(ctx, kind, name, **kwargs):
     if kind == "ansible.builtin.vars":
         value = ctx.resolve_or_missing(name)
         if value is jinja2.runtime.missing:
+            if "default" in kwargs:
+                return kwargs["default"]
             raise KeyError(f"lookup('vars'): {name} is undefined")
         return value
     if kind == "ansible.builtin.template":
@@ -84,6 +91,7 @@ def environment():
     env.globals["lookup"] = _lookup
     env.filters["from_yaml"] = yaml.safe_load
     env.filters["from_json"] = json.loads
+    env.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
     return env
 
 
@@ -125,6 +133,10 @@ BAD_KEYS = {
     "trailing newline": QA_KEY + "\n",
     "inner newline": QA_KEY + "\nExecStartPre=/bin/true",
     "inner space": QA_KEY + " x",
+    "quote": QA_KEY + '"',
+    "backslash": QA_KEY + "\\",
+    "percent": QA_KEY + "%h",
+    "not a tailscale key": "not-a-key",
     "null": None,
 }
 
@@ -235,11 +247,26 @@ class MainPlayKeyPreconditionTest(unittest.TestCase):
             with self.subTest(key=label):
                 self.assertEqual(self.evaluate(task, context(qa=bad)), [False])
 
+    def test_dedicated_key_assert_refuses_an_entry_naming_the_shared_key(self):
+        (task,) = self.dedicated_key_asserts()
+        ctx = context()
+        entry = dict(vm(QA_VMID), tailscale_authkey_var="officina_ci_tailscale_authkey")
+        ctx["runner_vms"] = [entry if v["vmid"] == QA_VMID else v for v in ctx["runner_vms"]]
+        self.assertEqual(self.evaluate(task, ctx), [False])
+
+    def test_dedicated_key_assert_refuses_an_undefined_key_variable(self):
+        (task,) = self.dedicated_key_asserts()
+        ctx = context()
+        del ctx["officina_qa_runner_tailscale_authkey"]
+        self.assertEqual(self.evaluate(task, ctx), [False])
+
     def test_shared_key_assert_refuses_malformed_keys(self):
         (task,) = [
             t
             for t in self.tasks
-            if "ansible.builtin.assert" in t and "officina_ci_tailscale_authkey" in str(t["ansible.builtin.assert"]["that"])
+            if "ansible.builtin.assert" in t
+            and "officina_ci_tailscale_authkey" in str(t["ansible.builtin.assert"]["that"])
+            and t not in self.dedicated_key_asserts()
         ]
         holds = lambda ctx: all(condition(c, ctx) for c in task["ansible.builtin.assert"]["that"])
         self.assertTrue(holds(context()))
@@ -319,6 +346,11 @@ class QaRunnerInPlaceUnitPathTest(unittest.TestCase):
             with self.subTest(key=label):
                 self.assertFalse(self.holds(context(qa=bad)))
 
+    def test_preconditions_refuse_an_undefined_key_variable(self):
+        ctx = context()
+        del ctx["officina_qa_runner_tailscale_authkey"]
+        self.assertFalse(self.holds(ctx))
+
     def test_preconditions_refuse_a_shared_key_runner(self):
         ctx = context()
         ctx["runner_vm_qa_vmid"] = 8001
@@ -369,6 +401,58 @@ class QaRunnerInPlaceUnitPathTest(unittest.TestCase):
         self.assertIn("systemctl enable tailscale-auth.service", script)
         # Re-enabling a disabled unit is a change, as is a new unit file.
         self.assertIn("systemctl is-enabled --quiet tailscale-auth.service", script)
+
+    def run_guest_script(self, root, stdin, enabled):
+        """Run the guest script against a temp unit path with a fake systemctl."""
+        (task,) = [t for t in self.tasks if installs_unit(t)]
+        script = template_value(task["ansible.builtin.command"]["argv"][-1], {**context(), "item": vm(QA_VMID)})
+        unit = root / "tailscale-auth.service"
+        self.assertIn(UNIT_PATH, script)
+        script = script.replace(UNIT_PATH, str(unit))
+        bindir = root / "bin"
+        bindir.mkdir(exist_ok=True)
+        state = root / "enabled"
+        if enabled:
+            state.touch()
+        elif state.exists():
+            state.unlink()
+        fake = bindir / "systemctl"
+        fake.write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{root}/calls"\n'
+            f'case "$1" in is-enabled) [ -e "{state}" ];; enable) touch "{state}";; esac\n'
+        )
+        fake.chmod(0o755)
+        env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}")
+        result = subprocess.run(
+            ["/bin/sh", "-c", script], input=stdin, env=env, capture_output=True, text=True, check=True
+        )
+        return result.stdout.strip(), unit
+
+    def test_guest_script_reports_and_enforces_the_unit_state(self):
+        content = UNIT.format(key=QA_KEY, name="officina-qa-runner-1", tags=QA_TAGS)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            out, unit = self.run_guest_script(root, content, enabled=False)
+            self.assertEqual(out, "changed")
+            self.assertEqual(unit.read_text(), content)
+            self.assertEqual(stat.S_IMODE(unit.stat().st_mode), 0o600)
+            self.assertFalse((root / "tailscale-auth.service.new").exists())
+            # Same content, enabled: nothing to do.
+            out, _ = self.run_guest_script(root, content, enabled=True)
+            self.assertEqual(out, "unchanged")
+            # Same content, disabled: re-enabling is a change.
+            out, _ = self.run_guest_script(root, content, enabled=False)
+            self.assertEqual(out, "changed")
+            # Same content with a loose mode: the mode is tightened.
+            unit.chmod(0o644)
+            out, _ = self.run_guest_script(root, content, enabled=True)
+            self.assertEqual(out, "unchanged")
+            self.assertEqual(stat.S_IMODE(unit.stat().st_mode), 0o600)
+            # New content replaces the unit.
+            out, _ = self.run_guest_script(root, content.replace(QA_KEY, QA_KEY + "x"), enabled=True)
+            self.assertEqual(out, "changed")
+            self.assertIn(QA_KEY + "x", unit.read_text())
 
     def install_task(self):
         (task,) = [t for t in self.tasks if installs_unit(t)]
