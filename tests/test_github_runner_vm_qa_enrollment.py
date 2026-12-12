@@ -516,6 +516,8 @@ class SitePlaybookTest(unittest.TestCase):
         self.assertIn("qa-runner-unit", play["tags"])
         self.assertNotIn("runners", play["tags"])
         self.assertEqual(play["hosts"], "pve05.home.arpa")
+        # Every task delegates to the VM's node and uses no facts.
+        self.assertIs(play.get("gather_facts"), False)
 
 
 if __name__ == "__main__":

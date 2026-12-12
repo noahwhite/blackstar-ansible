@@ -64,8 +64,13 @@
 # QEMU guest agent. Touches VM 8006 only and needs only the QA runner's key.
 # Opt-in like the runner play: it fires solely with `--tags qa-runner-unit` and
 # --extra-vars 'officina_qa_runner_tailscale_authkey={{ lookup("env","TS_QA_AUTH_KEY") }}'.
+# It targets pve05 like the runner play, so both paths resolve the role's
+# variables the same way; every task delegates to VM 8006's own node
+# (runner_vms.node, pve03), so pve05 needs only to be reachable. No facts are
+# used, so none are gathered.
 - name: QA runner enrollment unit (VM 8006, in place)
   hosts: pve05.home.arpa
+  gather_facts: false
   tags:
     - never
     - qa-runner-unit
