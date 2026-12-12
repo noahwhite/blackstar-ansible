@@ -1,5 +1,5 @@
 # =============================================================================
-# OFF-1896 — install the QA runner's enrollment unit on the EXISTING VM 8006.
+# OFF-1896 - install the QA runner's enrollment unit on the EXISTING VM 8006.
 #
 # cloud-init writes tailscale-auth.service only at VM creation, so the QA
 # runner's own auth key and tag set reach VM 8006 only through this path (or a
@@ -24,29 +24,48 @@
     that:
       - runner_vm_qa | length == 1
       - runner_vm_qa[0].tailscale_authkey_var is defined
-      - lookup('ansible.builtin.vars', runner_vm_qa[0].tailscale_authkey_var) | length > 0
+      - runner_vm_qa[0].tailscale_authkey_var != 'officina_ci_tailscale_authkey'
+      # One non-empty token with no whitespace or newline: a stray newline would
+      # break the snippet's YAML and the unit's ExecStart line.
+      - lookup('ansible.builtin.vars', runner_vm_qa[0].tailscale_authkey_var) is string
+      - >-
+        lookup('ansible.builtin.vars', runner_vm_qa[0].tailscale_authkey_var).split()
+        == [lookup('ansible.builtin.vars', runner_vm_qa[0].tailscale_authkey_var)]
     fail_msg: >-
       VM {{ runner_vm_qa_vmid }} must be one runner_vms entry that names its own
-      key variable (tailscale_authkey_var), and that variable must be supplied
-      via --extra-vars from officina BWS. This path never falls back to the
+      key variable (tailscale_authkey_var, not the shared key's), and that
+      variable must be supplied via --extra-vars from officina BWS as a single
+      token with no whitespace or newline. This path never falls back to the
       shared key. Nothing was written.
     quiet: true
 
-- name: Render the QA runner's cloud-init user-data snippet
-  ansible.builtin.template:
-    src: user-data.yaml.j2
-    dest: "{{ runner_vm_snippets_path }}/user-data-{{ item.name }}.yaml"
-    mode: "0644"
+- name: Ensure the snippets directory exists on the QA runner's node
+  ansible.builtin.file:
+    path: "{{ runner_vm_snippets_path }}"
+    state: directory
+    mode: "0755"
   delegate_to: "{{ item.node }}"
   loop: "{{ runner_vm_qa }}"
   loop_control:
     label: "{{ item.name }} -> {{ item.node }}"
-  # The rendered snippet embeds the tailscale auth key — keep it out of task output.
+
+# 0600: the snippet embeds a reusable auth key, and only root (qm) reads it.
+- name: Render the QA runner's cloud-init user-data snippet
+  ansible.builtin.template:
+    src: user-data.yaml.j2
+    dest: "{{ runner_vm_snippets_path }}/user-data-{{ item.name }}.yaml"
+    mode: "0600"
+  delegate_to: "{{ item.node }}"
+  loop: "{{ runner_vm_qa }}"
+  loop_control:
+    label: "{{ item.name }} -> {{ item.node }}"
+  # The rendered snippet embeds the tailscale auth key - keep it out of task output.
   no_log: true
 
 # The guest script writes the unit owner-only (as cloud-init does, 0600), swaps
-# it in only when it changed, then reloads systemd and keeps the unit enabled.
-# It prints "changed" or "unchanged" and never echoes the unit.
+# it in only when it changed, then reloads systemd and enables the unit if it
+# is not enabled. It prints "changed" (new unit or re-enabled) or "unchanged"
+# and never echoes the unit.
 - name: Install the QA runner's enrollment unit on the existing VM
   ansible.builtin.command:
     argv:
@@ -65,16 +84,20 @@
         set -eu
         umask 077
         unit=/etc/systemd/system/tailscale-auth.service
+        status=unchanged
         cat > "$unit.new"
         if cmp -s "$unit.new" "$unit"; then
           rm -f "$unit.new"
-          echo unchanged
         else
           mv -f "$unit.new" "$unit"
-          echo changed
+          status=changed
         fi
         systemctl daemon-reload
-        systemctl enable tailscale-auth.service
+        if ! systemctl is-enabled --quiet tailscale-auth.service; then
+          systemctl enable tailscale-auth.service
+          status=changed
+        fi
+        echo "$status"
     stdin: >-
       {{ (lookup('ansible.builtin.template', 'user-data.yaml.j2') | from_yaml).write_files
          | selectattr('path', 'equalto', '/etc/systemd/system/tailscale-auth.service')
@@ -97,11 +120,15 @@
   ansible.builtin.fail:
     msg: >-
       Installing the enrollment unit on VM {{ runner_vm_qa_vmid }} failed:
-      qm exit {{ runner_vm_qa_install.rc }}, qm stderr
+      qm exit {{ runner_vm_qa_install.rc }}, module message
+      "{{ runner_vm_qa_install.msg | default('') }}", qm stderr
       "{{ runner_vm_qa_install.stderr | default('') }}", guest result
       "{{ runner_vm_qa_install.stdout | default('') }}".
   vars:
     runner_vm_qa_install: "{{ runner_vm_qa_unit.results | first }}"
-  when: >-
-    runner_vm_qa_install.rc != 0
-    or (runner_vm_qa_install.stdout | from_json).exitcode | default(1) != 0
+  # In check mode the install task does not run qm, so there is no result to judge.
+  when:
+    - not ansible_check_mode
+    - >-
+      runner_vm_qa_install.rc != 0
+      or (runner_vm_qa_install.stdout | from_json).exitcode | default(1) != 0

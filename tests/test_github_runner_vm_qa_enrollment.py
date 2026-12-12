@@ -11,9 +11,10 @@ snippet or the installed unit is written, never falling back to the shared key.
 The repository has no Ansible in its test environment, so these tests render the
 role's templates and evaluate its task expressions with Jinja2 the way Ansible
 does (trim_blocks, strict undefined, the `vars` and `template` lookups, and the
-`from_yaml` filter). Run with
+`from_yaml` and `from_json` filters). Run with
     python3 -m unittest discover -s tests -v
 """
+import json
 import pathlib
 import unittest
 
@@ -82,6 +83,7 @@ def environment():
     )
     env.globals["lookup"] = _lookup
     env.filters["from_yaml"] = yaml.safe_load
+    env.filters["from_json"] = json.loads
     return env
 
 
@@ -104,6 +106,27 @@ def template_value(value, ctx):
 def condition(expr, ctx):
     """Evaluate a bare Ansible conditional (assert `that`, `when`)."""
     return bool(environment().compile_expression(expr)(**ctx))
+
+
+def conditions(value):
+    """An Ansible `when` / `changed_when` is a string or a list (ANDed in order)."""
+    return value if isinstance(value, list) else [value]
+
+
+def holds_all(value, ctx):
+    """Evaluate a `when` list the way Ansible does: in order, stopping at the first false."""
+    return all(condition(c, ctx) for c in conditions(value))
+
+
+# Values an operator could pass by mistake: each must be refused like an empty key.
+BAD_KEYS = {
+    "empty": "",
+    "whitespace": "   ",
+    "trailing newline": QA_KEY + "\n",
+    "inner newline": QA_KEY + "\nExecStartPre=/bin/true",
+    "inner space": QA_KEY + " x",
+    "null": None,
+}
 
 
 def native(value, ctx):
@@ -206,13 +229,33 @@ class MainPlayKeyPreconditionTest(unittest.TestCase):
         self.assertEqual(self.evaluate(task, context(qa="")), [False])
         self.assertEqual(self.evaluate(task, context()), [True])
 
+    def test_dedicated_key_assert_refuses_malformed_keys(self):
+        (task,) = self.dedicated_key_asserts()
+        for label, bad in BAD_KEYS.items():
+            with self.subTest(key=label):
+                self.assertEqual(self.evaluate(task, context(qa=bad)), [False])
+
+    def test_shared_key_assert_refuses_malformed_keys(self):
+        (task,) = [
+            t
+            for t in self.tasks
+            if "ansible.builtin.assert" in t and "officina_ci_tailscale_authkey" in str(t["ansible.builtin.assert"]["that"])
+        ]
+        holds = lambda ctx: all(condition(c, ctx) for c in task["ansible.builtin.assert"]["that"])
+        self.assertTrue(holds(context()))
+        for label, bad in BAD_KEYS.items():
+            with self.subTest(key=label):
+                self.assertFalse(holds(context(shared=bad)))
+
     def test_dedicated_key_assert_loop_label_hides_the_item(self):
         (task,) = self.dedicated_key_asserts()
         self.assertEqual(task["loop_control"]["label"], "{{ item.name }}")
 
-    def test_snippet_render_is_no_log(self):
+    def test_snippet_render_is_no_log_and_owner_only(self):
         for i in task_index(self.tasks, renders_snippet, "rendering the snippet"):
             self.assertIs(self.tasks[i].get("no_log"), True)
+            # The snippet embeds a reusable auth key; only root (qm) reads it.
+            self.assertEqual(self.tasks[i]["ansible.builtin.template"]["mode"], "0600")
 
 
 def installs_unit(task):
@@ -271,10 +314,35 @@ class QaRunnerInPlaceUnitPathTest(unittest.TestCase):
         self.assertTrue(self.holds(context(shared="")))
         self.assertFalse(self.holds(context(shared=SHARED_KEY, qa="")))
 
+    def test_preconditions_refuse_malformed_qa_keys(self):
+        for label, bad in BAD_KEYS.items():
+            with self.subTest(key=label):
+                self.assertFalse(self.holds(context(qa=bad)))
+
     def test_preconditions_refuse_a_shared_key_runner(self):
         ctx = context()
         ctx["runner_vm_qa_vmid"] = 8001
         self.assertFalse(self.holds(ctx), "the path must not install a unit on a shared-key runner")
+
+    def test_preconditions_refuse_an_entry_naming_the_shared_key(self):
+        ctx = context()
+        entry = dict(vm(QA_VMID), tailscale_authkey_var="officina_ci_tailscale_authkey")
+        ctx["runner_vms"] = [entry if v["vmid"] == QA_VMID else v for v in ctx["runner_vms"]]
+        self.assertFalse(self.holds(ctx), "the QA path must never install the shared key")
+
+    def test_snippet_is_owner_only_and_its_directory_is_ensured_first(self):
+        (render,) = task_index(self.tasks, renders_snippet, "rendering the snippet")
+        self.assertEqual(self.tasks[render]["ansible.builtin.template"]["mode"], "0600")
+        dirs = task_index(
+            self.tasks,
+            lambda t: t.get("ansible.builtin.file", {}).get("state") == "directory",
+            "ensuring the snippets directory",
+        )
+        self.assertLess(max(dirs), render)
+        for i in dirs:
+            self.assertEqual(self.tasks[i]["ansible.builtin.file"]["path"], "{{ runner_vm_snippets_path }}")
+            self.assertEqual(self.tasks[i]["delegate_to"], "{{ item.node }}")
+            self.assertEqual(self.tasks[i]["loop"], self.tasks[render]["loop"])
 
     def test_installed_unit_is_the_snippet_unit_with_the_qa_key(self):
         (task,) = [t for t in self.tasks if installs_unit(t)]
@@ -299,6 +367,54 @@ class QaRunnerInPlaceUnitPathTest(unittest.TestCase):
         self.assertIn(UNIT_PATH, script)
         self.assertIn("systemctl daemon-reload", script)
         self.assertIn("systemctl enable tailscale-auth.service", script)
+        # Re-enabling a disabled unit is a change, as is a new unit file.
+        self.assertIn("systemctl is-enabled --quiet tailscale-auth.service", script)
+
+    def install_task(self):
+        (task,) = [t for t in self.tasks if installs_unit(t)]
+        return task
+
+    def fail_task(self):
+        (task,) = [t for t in self.tasks if "ansible.builtin.fail" in t]
+        return task
+
+    @staticmethod
+    def guest(out="changed\n", exitcode=0):
+        """A `qm guest exec` result as the command module registers it."""
+        status = {"exited": 1, "exitcode": exitcode, "out-data": out}
+        return {"rc": 0, "stdout": json.dumps(status), "stderr": "", "changed": True}
+
+    def changed(self, result):
+        expr = self.install_task()["changed_when"]
+        return holds_all(expr, {**context(), "runner_vm_qa_unit": result})
+
+    def fails(self, result, check_mode=False):
+        task = self.fail_task()
+        ctx = {**context(), "ansible_check_mode": check_mode, "runner_vm_qa_unit": {"results": [result]}}
+        for name, value in task.get("vars", {}).items():
+            ctx[name] = native(value, ctx)
+        return holds_all(task["when"], ctx)
+
+    def test_changed_when_reports_the_guest_script_status(self):
+        self.assertTrue(self.changed(self.guest("changed\n")))
+        self.assertFalse(self.changed(self.guest("unchanged\n")))
+        self.assertFalse(self.changed({"rc": 1, "stdout": "", "stderr": "boom"}))
+
+    def test_fail_task_fails_on_every_unsuccessful_install(self):
+        self.assertFalse(self.fails(self.guest()))
+        self.assertFalse(self.fails(self.guest("unchanged\n")))
+        self.assertTrue(self.fails({"rc": 2, "stdout": "", "stderr": "", "msg": "No such file"}))
+        self.assertTrue(self.fails(self.guest(exitcode=1)))
+        # qm guest exec timed out: the guest status has no exit code.
+        self.assertTrue(self.fails({"rc": 0, "stdout": json.dumps({"exited": 0}), "stderr": ""}))
+
+    def test_fail_task_is_skipped_in_check_mode(self):
+        # In check mode the command module does not run qm: no rc, empty stdout.
+        skipped = {"skipped": True, "changed": False, "stdout": "", "msg": "Command would have run"}
+        self.assertFalse(self.fails(skipped, check_mode=True))
+
+    def test_fail_message_carries_the_module_msg(self):
+        self.assertIn("runner_vm_qa_install.msg", self.fail_task()["ansible.builtin.fail"]["msg"])
 
 
 class SitePlaybookTest(unittest.TestCase):

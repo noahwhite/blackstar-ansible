@@ -99,7 +99,7 @@ officina_ci_tailscale_tag: "tag:officina-ci"
 # Each entry: {vmid, name, node, cores, memory, disk}. Optional `storage` keys
 # the clone's target storage (default: runner_vm_storage / vm-storage). Set it
 # to a node-local storage for runners on nodes with no Ceph access (the m75q,
-# which are off the 10G cluster net) — e.g. storage: local-lvm. Optional
+# which are off the 10G cluster net) - e.g. storage: local-lvm. Optional
 # `tailscale_authkey_var` (the NAME of the variable holding the VM's own auth
 # key) and `tailscale_tags` (comma-separated) give a VM its own enrollment;
 # without them the VM uses the shared key and tag.
