@@ -22,18 +22,35 @@
 # --env takes the next word, dev or devstage, at most once. Exactly one of
 # --remove-backups and --keep-backups is required where the command takes them.
 #
-# Exit status: 1 for grammar refusal or credential failure, 3 after both
-# writer credentials validate. No command sends a request.
+# Each command sends one fixed request (OFF-1895) to the dev-tier admin origin
+# only; --env selects dev or devstage as a request parameter on that origin.
+# The writer credential goes as the CF-Access-Client-Id and
+# CF-Access-Client-Secret headers. curl reads the request from a configuration
+# this wrapper builds and passes on its stdin, after --disable, so no rc file,
+# netrc, proxy or CA setting the caller could reach applies; redirects are
+# never followed. The response body goes to stdout.
+#
+# Exit status: 0 when the request completes with a 2xx response; 1 for grammar
+# refusal or credential failure; 4 for any other response; 5 when no response
+# completes.
 QA_LIB=/usr/local/lib/officina-qa/qa-lib.sh
 # shellcheck source=qa-lib.sh
 . "$QA_LIB" || exit 1
 qa_clean_env
 # Byte-wise matching for the allowlists below; not exported to any child.
 LC_ALL=C
+QA_CURL=/usr/bin/curl
+QA_ORIGIN=https://admin.dev-officina.work
 
 # A refusal never echoes the rejected word, which may carry control characters.
 refuse() {
   qa_die "refusing: $1"
+}
+
+# Exit with status $1 after one stderr line.
+fail() {
+  printf '%s: %s\n' "${0##*/}" "$2" >&2
+  exit "$1"
 }
 
 # Per-argument allowlists; none lets a word start with '-'.
@@ -89,6 +106,7 @@ for ((p = 0; p < i; p++)); do
   esac
   [[ ${args[p]} =~ $pattern ]] || refuse "$cmd: argument $((p + 1)) is outside its <${kinds[p]}> allowlist"
 done
+pos=("${args[@]:0:i}")
 
 env=
 backups=
@@ -117,6 +135,43 @@ while [ "$i" -lt "$count" ]; do
 done
 [ "$flags" != backups ] || [ -n "$backups" ] || refuse "$cmd needs --remove-backups or --keep-backups"
 
+# The request contract: one method, path and JSON body per command. Every
+# word in a path or body has passed its allowlist above.
+remove_backups=false
+[ "$backups" != --remove-backups ] || remove_backups=true
+method=POST
+fields=()
+case "$cmd" in
+  me) method=GET path=/me ;;
+  cell-create)
+    path=/provisioning/cell-create
+    fields=(--arg env "${env:-dev}" --arg jurisdiction "${pos[1]}" --arg shape "${pos[0]}")
+    [ "${#pos[@]}" -eq 2 ] || fields+=(--arg instanceSize "${pos[2]}")
+    ;;
+  cell-retry)
+    path=/provisioning/cell-retry
+    fields=(--arg hostName "${pos[0]}" --arg env dev)
+    ;;
+  cell-delete-failed | cell-remove)
+    path=/provisioning/$cmd
+    fields=(--arg hostName "${pos[0]}" --arg env dev --argjson removeBackups "$remove_backups")
+    ;;
+  job-resume) path=/provisioning/jobs/${pos[0]}/resume ;;
+  qa-cancel-run)
+    path=/provisioning/jobs/${pos[0]}/qa-cancel-run
+    fields=(--arg afterStep "${pos[1]}")
+    ;;
+  tenant-deprovision | deprovision-retry)
+    path=/provisioning/deprovision
+    [ "$cmd" = tenant-deprovision ] || path=/provisioning/deprovision-retry
+    fields=(--arg tenantId "${pos[0]}" --arg env "${env:-dev}")
+    ;;
+esac
+body=
+if [ "${#fields[@]}" -gt 0 ]; then
+  body=$("$QA_JQ" -cn '$ARGS.named' "${fields[@]}") || qa_die "building the request body failed"
+fi
+
 QA_ENV_FILE=/etc/officina-qa/writer-infisical.env
 [[ ! -L $QA_ENV_FILE && -f $QA_ENV_FILE && -r $QA_ENV_FILE ]] || qa_die "cannot read the writer credential file"
 # Root can pass -r even when the owner read bit is clear.
@@ -124,21 +179,39 @@ QA_ENV_FILE=/etc/officina-qa/writer-infisical.env
 qa_login
 
 # Read both keys in one folder lookup. Validate the decoded strings inside
-# jq before Bash can discard NULs or strip trailing newlines. Discard the
-# result and diagnostics, even if the CLI fails after writing valid JSON.
+# jq before Bash can discard NULs or strip trailing newlines, and build the
+# curl configuration there: each value goes in double quotes with only '\'
+# and '"' escaped, which curl reads back as the exact value. Discard
+# diagnostics, and fail even if the CLI fails after writing valid JSON.
 set -o pipefail
-INFISICAL_TOKEN="$QA_TOKEN" "$QA_INFISICAL" secrets --projectId="$QA_PROJECT" \
+config=$(INFISICAL_TOKEN="$QA_TOKEN" "$QA_INFISICAL" secrets --projectId="$QA_PROJECT" \
   --env="$QA_ENVIRONMENT" --path="$QA_FOLDER" --domain="$QA_DOMAIN" --silent --output json 2>/dev/null |
-  "$QA_JQ" -se '
-    def valid($key):
+  "$QA_JQ" -sr --arg url "$QA_ORIGIN/api/admin$path" --arg method "$method" --arg body "$body" '
+    def value($key):
       map(select(.secretKey == $key) | .secretValue)
-      | length == 1 and (.[0] | type == "string" and length > 0
-        and (explode | all(. >= 32 and . != 127)));
-    length == 1 and (.[0] | type == "array"
-      and valid("QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_ID")
-      and valid("QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_SECRET"))
-  ' >/dev/null 2>&1 || qa_die "reading the writer credentials failed"
+      | if length == 1 and (.[0] | type == "string" and length > 0
+          and (explode | all(. >= 32 and . != 127)))
+        then .[0] else error("invalid \($key)") end;
+    def quoted: "\"" + (gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\"";
+    if length == 1 and (.[0] | type == "array") then .[0] else error("not one array") end
+    | "url = \($url | quoted)",
+      "request = \($method | quoted)",
+      "header = \("CF-Access-Client-Id: " + value("QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_ID") | quoted)",
+      "header = \("CF-Access-Client-Secret: " + value("QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_SECRET") | quoted)",
+      if $body == "" then empty
+      else "header = \"Content-Type: application/json\"", "data-raw = \($body | quoted)" end
+  ' 2>/dev/null) || qa_die "reading the writer credentials failed"
 unset QA_TOKEN
 
-printf '%s: %s: accepted; no request is sent\n' "${0##*/}" "$cmd" >&2
-exit 3
+# --disable must come first; --proto limits the request to HTTPS and, without
+# --location, a redirect is returned, not followed. curl writes the status
+# code after the body on stdout; it is split off here and the body printed.
+response=$(printf '%s\n' "$config" | "$QA_CURL" --disable --config - --proto =https --noproxy '*' \
+  --silent --show-error --max-time 120 --write-out '%{http_code}')
+status=$?
+unset config
+[ "$status" -eq 0 ] || fail 5 "$cmd: the request did not complete"
+code=${response: -3}
+printf '%s' "${response:0:${#response}-3}"
+[[ $code == 2[0-9][0-9] ]] || fail 4 "$cmd: HTTP $code"
+exit 0
