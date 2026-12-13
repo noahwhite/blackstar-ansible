@@ -248,17 +248,24 @@ holds_protected() {
 BODY_DECODER='
 import json, re, sys
 class Obj(list): pass
-def refuse(name): raise ValueError(name)
-decoder = json.JSONDecoder(parse_constant=refuse, object_pairs_hook=Obj)
+class Num: pass
+class NotJson(Exception): pass
+def refuse(name): raise NotJson(name)
+# Numbers are never converted, so no size limit on them can end the check.
+decoder = json.JSONDecoder(parse_constant=refuse, object_pairs_hook=Obj,
+                           parse_int=lambda s: Num(), parse_float=lambda s: Num())
 space = re.compile(r"[ \t\n\r]*")
 try:
     text = sys.stdin.buffer.read().decode("utf-8")
     docs, i = [], space.match(text).end()
     while i < len(text):
-        doc, i = decoder.raw_decode(text, i)
+        doc, end = decoder.raw_decode(text, i)
         docs.append(doc)
-        i = space.match(text, i).end()
-except ValueError:
+        i = space.match(text, end).end()
+        # "01" is not two numbers: a number must be followed by space or the end.
+        if isinstance(doc, Num) and i == end and i < len(text):
+            raise NotJson(i)
+except (UnicodeDecodeError, json.JSONDecodeError, NotJson):
     docs = []
 if not docs:
     sys.stdout.write("N")

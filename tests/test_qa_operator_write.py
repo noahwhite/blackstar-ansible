@@ -208,7 +208,7 @@ class WriterCase(unittest.TestCase):
                 name,
                 "#!/bin/bash\n"
                 f"{{ printf 'host=%s\\x1f' {name}; printf '%s\\x1f' \"$@\"; "
-                "printf 'stdin='; cat; printf '\\n'; } >> "
+                "printf 'stdin='; /usr/bin/cat; printf '\\n'; } >> "
                 f"{self.requests}\n"
                 "exit 0\n",
             )
@@ -219,9 +219,10 @@ class WriterCase(unittest.TestCase):
         lib = replace_constant(lib, "QA_INFISICAL", str(self.bin / "infisical"))
         lib = replace_constant(lib, "QA_SETPRIV", str(self.bin / "setpriv"))
         lib = replace_constant(lib, "QA_JQ", str(self.bin / "jq"))
-        # The stub directory goes first on the wrapper's fixed PATH, so any
-        # request program looked up by name reaches a recording stub.
-        lib = replace_once(lib, "export PATH=/usr/local/bin:", f"export PATH={self.bin}:/usr/local/bin:")
+        # The wrapper's fixed PATH holds only the stub directory, so a program
+        # looked up by name either runs through a recording stub or is not
+        # found, which run_writer fails on.
+        lib = replace_once(lib, "export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin ", f"export PATH={self.bin} ")
         # The wrapper's fixed HOME=/root, moved into the temp tree so a test can
         # plant the client rc and netrc files root's home would hold.
         self.root_home = self.tmp / "root"
@@ -274,11 +275,14 @@ case "$1" in
     echo fixture-token ;;
   secrets)
     [[ $INFISICAL_TOKEN == fixture-token ]] || exit 91
-    cat {self.response} ;;
+    /usr/bin/cat {self.response} ;;
   *) exit 92 ;;
 esac
 [[ ! -e {self.tmp}/fail-$1 ]]
 """)
+        self._stub("stat", "#!/bin/bash\n"
+                   f"{{ printf 'host=stat'; printf '\\x1f%s' \"$@\"; printf '\\n'; }} >> {self.requests}\n"
+                   'exec /usr/bin/stat "$@"\n')
 
     def write_response(self, values):
         self.response.write_text(json.dumps([
@@ -291,10 +295,10 @@ esac
         path.chmod(0o755)
         return path
 
-    def run_writer(self, *args, env=None):
+    def run_writer(self, *args, env=None, unstubbed_ok=False):
         base = {"PATH": os.environ["PATH"]}
         base.update(env or {})
-        return subprocess.run(
+        res = subprocess.run(
             [str(self.writer), *args],
             input="stdin-probe\n",
             capture_output=True,
@@ -303,6 +307,9 @@ esac
             cwd=self.tmp,
             timeout=60,
         )
+        if not unstubbed_ok:
+            self.assertNotIn("command not found", res.stderr, "the wrapper ran a program without a recording stub")
+        return res
 
     def request_log(self):
         return self.requests.read_text()
@@ -315,7 +322,7 @@ esac
         for value in PROTECTED:
             for channel in (res.stdout, res.stderr, self.request_log(), *res.args):
                 self.assertNotIn(value, channel)
-        self.assertNotRegex(self.request_log(), r"host=(?!infisical\x1f|jq\x1f|python3\x1f|curl\x1f)")
+        self.assertNotRegex(self.request_log(), r"host=(?!infisical\x1f|jq\x1f|python3\x1f|stat\x1f|curl\x1f)")
 
     def assert_no_request(self):
         self.assertEqual(self.curl_calls(), [])
@@ -721,13 +728,6 @@ class WriterKeepsCredentialsPrivate(WriterCase):
 
     def setUp(self):
         super().setUp()
-        # The wrapper's fixed PATH holds only the stub directory, so a program
-        # looked up by name either runs through a recording stub or is not found.
-        self.lib.write_text(replace_once(self.lib.read_text(), f"PATH={self.bin}:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin ",
-                                         f"PATH={self.bin} "))
-        self._stub("stat", "#!/bin/bash\n"
-                   f"{{ printf 'host=stat'; printf '\\x1f%s' \"$@\"; printf '\\n'; }} >> {self.requests}\n"
-                   'exec /usr/bin/stat "$@"\n')
         self.bootstrap.write_text(BOOTSTRAP.replace("'fixture-id'", f"'{self.BOOT_ID}'")
                                   .replace('"fixture-secret"', f"'{self.BOOT_SECRET}'"))
         self.values = dict(self.WRITER)
@@ -750,12 +750,12 @@ esac
 [[ ! -e {self.tmp}/fail-$1 ]]
 """)
 
-    def run_with(self, status, payload, truncate=False):
+    def run_with(self, status, payload, truncate=False, unstubbed_ok=False):
         self.requests.write_text("")
         self.origin.requests.clear()
         self.origin.response = (status, {}, payload)
         self.origin.truncate = truncate
-        return self.run_writer("cell-retry", HOST)
+        return self.run_writer("cell-retry", HOST, unstubbed_ok=unstubbed_ok)
 
     def assert_no_leak(self, res):
         for value in self.protected:
@@ -793,23 +793,32 @@ esac
         text = self.writer.read_text()
         self.writer.write_text(replace_once(text, "\nqa_login keep\n",
                                             '\nqa_login keep\ngrep -q -- "$QA_BOOTSTRAP_SECRET" /dev/null\n'))
-        res = self.run_with(200, b"{}")
+        res = self.run_with(200, b"{}", unstubbed_ok=True)
         self.assertIn("grep: command not found", res.stderr)
+        with self.assertRaisesRegex(AssertionError, "without a recording stub"):
+            self.run_with(200, b"{}")
 
     def test_ac1_every_program_named_by_path_is_a_stubbed_constant(self):
-        # A child named by absolute path bypasses PATH; each one must be a
-        # constant the harness replaces with a recording stub, or the startup
-        # re-exec, which passes only the wrapper's own arguments.
-        allowed = {"QA_CURL=/usr/bin/curl", "QA_PYTHON=/usr/bin/python3", "QA_INFISICAL=/usr/bin/infisical",
-                   "QA_SETPRIV=/usr/bin/setpriv", "QA_JQ=/usr/bin/jq",
-                   'exec /usr/bin/env -i /bin/bash -p -- "$0" "$@"'}
+        # A child named by absolute path bypasses PATH. Every line naming a
+        # program directory, quoted or not, must be one of these: a constant
+        # the harness replaces with a recording stub, the startup re-exec
+        # (only the wrapper's own arguments), or the fixed PATH and the QA
+        # user's shell, which the writer never reaches.
+        allowed = {
+            "QA_CURL=/usr/bin/curl", "QA_PYTHON=/usr/bin/python3", "QA_INFISICAL=/usr/bin/infisical",
+            "QA_SETPRIV=/usr/bin/setpriv", "QA_JQ=/usr/bin/jq",
+            'exec /usr/bin/env -i /bin/bash -p -- "$0" "$@"',
+            "export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8",
+            'export HOME="$QA_HOME" USER="$QA_USER" LOGNAME="$QA_USER" SHELL=/bin/bash \\',
+            'PATH=/usr/local/bin:/usr/bin:/bin PLAYWRIGHT_BROWSERS_PATH="$QA_PLAYWRIGHT_BROWSERS_PATH"',
+            "--inh-caps=-all --bounding-set=-all -- /bin/bash --noprofile --norc -c "
+            "'cd -- \"$1\" || exit 1; shift; exec -- \"$@\"' \\",
+        }
         for path in (WRITER, LIB):
-            for line in path.read_text().splitlines():
+            for number, line in enumerate(path.read_text().splitlines(), 1):
                 code = line.strip()
-                if code.startswith("#") or not re.search(r"(^|[\s=(])/(usr/)?s?bin/", code):
+                if number == 1 or code.startswith("#") or not re.search(r"/(usr/(local/)?)?s?bin/", code):
                     continue
-                if code.startswith(("export ", "--inh-caps=")):
-                    continue  # the fixed PATH, SHELL and the setpriv launch of the QA user's shell
                 with self.subTest(file=path.name, line=code):
                     self.assertIn(code, allowed)
 
@@ -964,8 +973,17 @@ kill -KILL $$
             with self.subTest(extra=extra):
                 self.assert_printed(self.run_with(200, payload.encode()), payload)
         # A JSON document followed by text that is not JSON: the whole text is not JSON.
-        payload = '["%s"] trailing words' % value
-        self.assert_printed(self.run_with(200, payload.encode()), payload)
+        for payload in ('["%s"] trailing words' % value, '["%s"]\n01' % value):
+            with self.subTest(payload=payload):
+                self.assert_printed(self.run_with(200, payload.encode()), payload)
+
+    def test_ac3_withholds_an_escaped_value_beside_a_very_long_number(self):
+        # Valid JSON however many digits a number has.
+        value = self.escaped(self.values[WRITER_KEYS[1]])
+        for number in ("9" * 5000, "0." + "9" * 5000, "1e" + "9" * 5000):
+            with self.subTest(digits=len(number)):
+                payload = '["%s",%s]' % (value, number)
+                self.assert_withheld(self.run_with(200, payload.encode()), 200)
 
     def test_ac3_each_object_key_is_checked_once(self):
         # A long key over many leaves; checking the key again per leaf grows quadratically.
