@@ -33,9 +33,9 @@
 # Protected values (OFF-1904): the two writer values, the Infisical bootstrap
 # client ID and secret, and the run-time access token. None is ever a process
 # argument or printed: they reach a child only on stdin or in its environment,
-# and the diagnostics of every child that runs once one is loaded are
-# discarded, except curl's error message, which is printed as
-# "curl: (<code>) <message>" only when its code is curl's exit status and it
+# and the diagnostics of every child that runs after the bootstrap
+# credential is read are discarded, except curl's error message, which is
+# printed as "curl: (<code>) <message>" only when curl wrote it and that line
 # holds no protected value. The response body, NUL bytes removed, goes to stdout only
 # after a check finds no protected value in that text and, when the whole text
 # is one or more JSON documents, in any decoded string or object key, those
@@ -262,11 +262,13 @@ body_is_clean() {
 
 # --disable must come first; --proto limits the request to HTTPS and, without
 # --location, a redirect is returned, not followed. curl's own stderr is
-# discarded, since it is not checked; --write-out appends a newline, curl's
-# exit code and error message, a newline and the status code to the body on
-# stdout, and they are split off here.
+# discarded, since it is not checked; --write-out appends a trailer to the body
+# on stdout: a newline, a random mark, curl's exit code and error message, a
+# newline and the status code. It is split off here. The body cannot know the
+# mark, so a last line without it is body text: curl ended before its trailer.
+mark=m$SRANDOM$SRANDOM$SRANDOM
 response=$(printf '%s\n' "$config" | "$QA_CURL" --disable --config - --proto =https --noproxy '*' \
-  --silent --max-time 120 --write-out '\n%{exitcode} %{errormsg}\n%{http_code}' 2>/dev/null)
+  --silent --max-time 120 --write-out "\\n$mark %{exitcode} %{errormsg}\\n%{http_code}" 2>/dev/null)
 status=$?
 unset config
 code=${response##*$'\n'}
@@ -275,11 +277,10 @@ diagnostic=${response##*$'\n'}
 body=${response%$'\n'*}
 unset response
 if [ "$status" -ne 0 ]; then
-  # A trailer whose code is not curl's exit status is body text: curl ended
-  # before writing it.
-  if [[ $diagnostic =~ ^([0-9]+)\ (.+)$ ]] && [ "${BASH_REMATCH[1]}" = "$status" ] &&
-    ! holds_protected "$diagnostic"; then
-    printf 'curl: (%s) %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" >&2
+  if [[ $diagnostic =~ ^$mark\ ([0-9]+)\ (.+)$ ]]; then
+    # Check the line as it will be printed.
+    printf -v diagnostic 'curl: (%s) %s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    holds_protected "$diagnostic" || printf '%s\n' "$diagnostic" >&2
   fi
   fail 5 "$cmd: the request did not complete"
 fi

@@ -821,28 +821,49 @@ esac
         self.assertEqual(res.returncode, 5)
         self.assertIn("curl: (60)", res.stderr)
 
-    def test_ac1_a_curl_error_message_holding_a_protected_value_is_not_printed(self):
-        # A client that fails and reports a writer value in its error message.
+    def failing_client(self, message):
+        """A client that fails with exit 7 and writes a full trailer, mark included, holding message."""
         self._stub("curl", f"""#!/bin/bash
 {{ printf 'host=curl'; printf '\\x1f%s' "$@"; printf '\\n'; }} >> {self.requests}
 cat > /dev/null
-printf '%s\\n%s %s\\n000' 'partial' 7 'failed near {self.values[WRITER_KEYS[1]]}'
+for a; do [ "$p" = --write-out ] && w=$a; p=$a; done
+w=${{w#'\\n'}}
+printf '%s\\n%s %s %s\\n000' 'partial' "${{w%% *}}" 7 '{message}'
 exit 7
 """)
+
+    def test_ac1_a_curl_error_message_holding_a_protected_value_is_not_printed(self):
+        self.failing_client("refused")
+        res = self.run_with(200, b"{}")
+        self.assertEqual(res.stderr, f"curl: (7) refused\n{NAME}: cell-retry: the request did not complete\n")
+        self.failing_client(f"failed near {self.values[WRITER_KEYS[1]]}")
+        res = self.run_with(200, b"{}")
+        self.assert_no_leak(res)
+        self.assertEqual((res.returncode, res.stdout, res.stderr),
+                         (5, "", f"{NAME}: cell-retry: the request did not complete\n"))
+
+    def test_ac1_a_protected_value_spanning_the_printed_curl_error_is_not_printed(self):
+        # The value matches only once the code is framed as "(7)".
+        self.values[WRITER_KEYS[1]] = "(7) refused"
+        self.write_response(self.values)
+        self.protected = (*self.protected[:-1], self.values[WRITER_KEYS[1]])
+        self.failing_client("refused")
         res = self.run_with(200, b"{}")
         self.assert_no_leak(res)
         self.assertEqual((res.returncode, res.stdout, res.stderr),
                          (5, "", f"{NAME}: cell-retry: the request did not complete\n"))
 
     def test_ac3_a_client_killed_before_its_trailer_prints_no_body_line(self):
-        # Body bytes end in a line shaped like curl's trailer; no trailer follows.
+        # Body bytes end in a line shaped like a trailer whose code matches the
+        # killed status (128 + 9); no trailer follows.
         self._stub("curl", f"""#!/bin/bash
 {{ printf 'host=curl'; printf '\\x1f%s' "$@"; printf '\\n'; }} >> {self.requests}
 cat > /dev/null
-printf '%s\\n%s\\n%s' 'partial' '7 body-fragment' '200'
-kill -TERM $$
+printf '%s\\n%s\\n%s' 'partial' '137 body-fragment' '200'
+kill -KILL $$
 """)
         res = self.run_with(200, b"{}")
+        self.assert_no_leak(res)
         self.assertEqual((res.returncode, res.stdout, res.stderr),
                          (5, "", f"{NAME}: cell-retry: the request did not complete\n"))
 
