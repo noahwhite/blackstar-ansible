@@ -159,7 +159,7 @@ qa_login() {
   QA_TOKEN=$(INFISICAL_UNIVERSAL_AUTH_CLIENT_ID="$cid" INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET="$csec" \
     "$QA_INFISICAL" login --method=universal-auth --domain="$QA_DOMAIN" --plain --silent 2>/dev/null)
   local rc=$?
-  [ "$1" != keep ] || QA_BOOTSTRAP_ID=$cid QA_BOOTSTRAP_SECRET=$csec
+  [ "${1-}" != keep ] || QA_BOOTSTRAP_ID=$cid QA_BOOTSTRAP_SECRET=$csec
   csec=""
   [ "$rc" -eq 0 ] && [ -n "$QA_TOKEN" ] || qa_die "Infisical login failed"
 }

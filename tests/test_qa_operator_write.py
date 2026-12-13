@@ -834,6 +834,18 @@ exit 7
         self.assertEqual((res.returncode, res.stdout, res.stderr),
                          (5, "", f"{NAME}: cell-retry: the request did not complete\n"))
 
+    def test_ac3_a_client_killed_before_its_trailer_prints_no_body_line(self):
+        # Body bytes end in a line shaped like curl's trailer; no trailer follows.
+        self._stub("curl", f"""#!/bin/bash
+{{ printf 'host=curl'; printf '\\x1f%s' "$@"; printf '\\n'; }} >> {self.requests}
+cat > /dev/null
+printf '%s\\n%s\\n%s' 'partial' '7 body-fragment' '200'
+kill -TERM $$
+""")
+        res = self.run_with(200, b"{}")
+        self.assertEqual((res.returncode, res.stdout, res.stderr),
+                         (5, "", f"{NAME}: cell-retry: the request did not complete\n"))
+
     def test_ac3_a_body_without_a_protected_value_is_printed_json_or_not(self):
         for payload in ('{"status":"done","a":["x"]}\n', "plain text, not JSON\n", '{"a":1} {"b":"two"}', ""):
             with self.subTest(payload=payload):

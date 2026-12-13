@@ -33,9 +33,10 @@
 # Protected values (OFF-1904): the two writer values, the Infisical bootstrap
 # client ID and secret, and the run-time access token. None is ever a process
 # argument or printed: they reach a child only on stdin or in its environment,
-# and the diagnostics of every child are discarded, except curl's error
-# message, which is printed as "curl: (<code>) <message>" only when it holds no
-# protected value. The response body, NUL bytes removed, goes to stdout only
+# and the diagnostics of every child that runs once one is loaded are
+# discarded, except curl's error message, which is printed as
+# "curl: (<code>) <message>" only when its code is curl's exit status and it
+# holds no protected value. The response body, NUL bytes removed, goes to stdout only
 # after a check finds no protected value in that text and, when the whole text
 # is one or more JSON documents, in any decoded string or object key, those
 # under repeated keys included; jq decodes on stdin, and the matching is done
@@ -274,7 +275,10 @@ diagnostic=${response##*$'\n'}
 body=${response%$'\n'*}
 unset response
 if [ "$status" -ne 0 ]; then
-  if [[ $diagnostic =~ ^([0-9]+)\ (.+)$ ]] && ! holds_protected "$diagnostic"; then
+  # A trailer whose code is not curl's exit status is body text: curl ended
+  # before writing it.
+  if [[ $diagnostic =~ ^([0-9]+)\ (.+)$ ]] && [ "${BASH_REMATCH[1]}" = "$status" ] &&
+    ! holds_protected "$diagnostic"; then
     printf 'curl: (%s) %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" >&2
   fi
   fail 5 "$cmd: the request did not complete"
