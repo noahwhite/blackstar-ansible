@@ -1,0 +1,33 @@
+# OFF-1904 QA evidence
+
+Deployment review of "Keep credential values out of the QA writer wrapper's arguments and output".
+
+- Build: blackstar-ansible `main` d210823 (merge of PR #81, reviewed head 840595c), applied by the owner's `qa-runner.yml` run.
+  The deployed `/usr/local/sbin/qa-operator-write`, `/usr/local/lib/officina-qa/qa-lib.sh` and `/usr/local/sbin/qa-operator-dispatcher` are byte-identical (SHA-256) to d210823.
+- Environment: `officina-qa-runner-1` (QA runner, dev tier), reached as root over Tailscale SSH.
+- Fixtures: none; all five protected values were synthetic stand-ins, and no probe read or used a real QA credential.
+  Each stand-in carries a marker plus double quotes, backslashes and spaces.
+- Method: the unmodified deployed wrapper ran as root inside `unshare --mount --net --propagation private`, a namespace with loopback only.
+  These stand-ins were bind-mounted in the namespace only: a directory over `/etc/officina-qa` holding only a stand-in writer bootstrap file, an Infisical CLI stub, an `/etc/hosts` that points `admin.dev-officina.work` at 127.0.0.1, and the system CA bundle plus a stand-in CA.
+  The Infisical stub checked that it received the bootstrap values and the token in its environment, and wrote all five stand-ins to its own stderr on every call.
+  A stand-in HTTPS origin on 127.0.0.1:443 served each case's status and body, and checked that the request's `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers matched the writer stand-ins.
+  Every case ran under `strace -f -e trace=execve`, and every argument of every process started was decoded and searched for the stand-ins.
+  A control process that put a stand-in in a child's argument and on stdout was flagged by the same check.
+- Verified: 2026-12-13, 14:40Z to 14:50Z.
+- Raw assertion output (stand-in values only) and a self-contained evidence page are attached to the Linear story.
+
+## Verdicts
+
+| Item | Verdict | Evidence |
+| -- | -- | -- |
+| AC1 | Met | 45 of 45 cases covering grammar refusal, credential failure, 2xx responses, 4xx and 5xx responses and no completed response. None of the five stand-ins appeared in stdout, stderr or any argument of any process the wrapper started. The processes started were `bash`, `env`, `stat`, `jq`, `curl`, `python3` and the Infisical CLI. All 37 requests that reached the origin carried the writer stand-ins as headers, so the values were in use. |
+| AC2 | Met | `python3 -m unittest discover -s tests -v` at d210823 ran 221 tests, OK, 1 skipped (`ALLOY_BIN` unset, pre-existing). The repository has no other guard, CI or lint configuration. |
+| AC3 | Met | Each of the five values, sent exactly and JSON-escaped in 200, 403 and 500 responses, was withheld with `qa-operator-write: <command>: response body withheld`. Bodies with an escaped value under a repeated key, as an object key, in a second JSON document, deep in nesting, split by a NUL byte, or in a non-JSON body were withheld. A body nested 100,000 levels deep, which the check cannot decode, was withheld. Clean JSON, text, multi-document and NUL-carrying bodies were printed byte for byte with NUL bytes removed. Exit statuses 0 and 4 and the `HTTP <code>` line did not change when a body was withheld. A truncated body, an empty reply and a refused connection printed no body and exited 5. |
+| DoD | Met | AC1 to AC3 are met. PR #81 extends `tests/test_qa_operator_write.py`, and the suite passes at d210823. PR #81 carries a review of record on its merged head 840595c. The wrapper's header comment documents the protected values, the body check, the withheld line and the exit statuses; no runbook covers the wrapper. A staging check is not needed beyond this run: there is one QA runner and no staged copy of it. The deployed `qa-names`, which shares the changed `qa-lib.sh` login, ran against stand-ins with exit 0, key names only and empty stderr, and no `QA_BOOTSTRAP_*` variable reached any child, so no regression was found. |
+
+## Notes
+
+The real-credential `qa-canary` smoke run was not part of this round, because this round used no real QA credential; the stand-in `qa-names` run covers the shared library.
+A curl error message holding a protected value was not exercised live, because curl does not quote header values in its messages.
+An escaped value in a body that is not wholly JSON is the story's accepted open risk, so it was not tested as a failure.
+Bash prints its own "ignored null byte" warning for a body that carries a NUL byte; it holds no value.
