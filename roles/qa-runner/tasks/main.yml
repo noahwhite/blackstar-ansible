@@ -33,6 +33,7 @@
     name:
       - curl
       - jq
+      - python3 # qa-operator-write checks response bodies with it
       - ca-certificates
       - gnupg
       - xz-utils

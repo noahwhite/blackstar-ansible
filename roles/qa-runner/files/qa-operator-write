@@ -28,11 +28,26 @@
 # CF-Access-Client-Secret headers. curl reads the request from a configuration
 # this wrapper builds and passes on its stdin, after --disable, so no rc file,
 # netrc, proxy or CA setting the caller could reach applies; redirects are
-# never followed. The response body goes to stdout.
+# never followed.
+#
+# Protected values (OFF-1904): the two writer values, the Infisical bootstrap
+# client ID and secret, and the run-time access token. None is ever a process
+# argument or printed: they reach a child only on stdin or in its environment,
+# and the diagnostics of every child that runs after the bootstrap credential
+# is read are discarded, except curl's error message, which is printed as
+# "curl: (<code>) <message>" only when curl wrote it and that line holds no
+# protected value. The response body, NUL bytes removed, goes to stdout only
+# after a check finds no protected value in that text and, when the whole text
+# is one or more JSON documents (strict RFC 8259 grammar), in any decoded
+# string or object key, those under repeated keys included; Python decodes on
+# stdin, and the matching is done in Bash. When the check finds one or cannot
+# run, no body is printed and stderr gets
+# "qa-operator-write: <command>: response body withheld". When no response
+# completes, no body is printed.
 #
 # Exit status: 0 when the request completes with a 2xx response; 1 for grammar
 # refusal or credential failure; 4 for any other response; 5 when no response
-# completes.
+# completes. Withholding the body changes none of these.
 QA_LIB=/usr/local/lib/officina-qa/qa-lib.sh
 # shellcheck source=qa-lib.sh
 . "$QA_LIB" || exit 1
@@ -40,6 +55,7 @@ qa_clean_env
 # Byte-wise matching for the allowlists below; not exported to any child.
 LC_ALL=C
 QA_CURL=/usr/bin/curl
+QA_PYTHON=/usr/bin/python3
 QA_ORIGIN=https://admin.dev-officina.work
 
 # A refusal never echoes the rejected word, which may carry control characters.
@@ -177,15 +193,17 @@ QA_ENV_FILE=/etc/officina-qa/writer-infisical.env
 [[ ! -L $QA_ENV_FILE && -f $QA_ENV_FILE && -r $QA_ENV_FILE ]] || qa_die "cannot read the writer credential file"
 # Root can pass -r even when the owner read bit is clear.
 [[ $(stat -c %A -- "$QA_ENV_FILE") == -r* ]] || qa_die "writer credential file lacks owner read permission"
-qa_login
+qa_login keep
 
 # Read both keys in one folder lookup. Validate the decoded strings inside
 # jq before Bash can discard NULs or strip trailing newlines, and build the
 # curl configuration there: each value goes in double quotes with only '\'
 # and '"' escaped, which curl reads back as the exact value. A value with a
 # leading or trailing space (or only spaces) is refused: the server would trim
-# it, and curl drops a header whose value is all spaces. Discard
-# diagnostics, and fail even if the CLI fails after writing valid JSON.
+# it, and curl drops a header whose value is all spaces. The two values also
+# come first, one per line, for the body check; they hold no control
+# character, so a newline ends each. Discard diagnostics, and fail even if the
+# CLI fails after writing valid JSON.
 set -o pipefail
 config=$(INFISICAL_TOKEN="$QA_TOKEN" "$QA_INFISICAL" secrets --projectId="$QA_PROJECT" \
   --env="$QA_ENVIRONMENT" --path="$QA_FOLDER" --domain="$QA_DOMAIN" --silent --output json 2>/dev/null |
@@ -197,24 +215,121 @@ config=$(INFISICAL_TOKEN="$QA_TOKEN" "$QA_INFISICAL" secrets --projectId="$QA_PR
         then .[0] else error("invalid \($key)") end;
     def quoted: "\"" + (gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\"";
     if length == 1 and (.[0] | type == "array") then .[0] else error("not one array") end
-    | "url = \($url | quoted)",
+    | value("QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_ID") as $id
+    | value("QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_SECRET") as $secret
+    | $id, $secret,
+      "url = \($url | quoted)",
       "request = \($method | quoted)",
-      "header = \("CF-Access-Client-Id: " + value("QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_ID") | quoted)",
-      "header = \("CF-Access-Client-Secret: " + value("QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_SECRET") | quoted)",
+      "header = \("CF-Access-Client-Id: " + $id | quoted)",
+      "header = \("CF-Access-Client-Secret: " + $secret | quoted)",
       if $body == "" then (if $method == "POST" then "header = \"Content-Length: 0\"" else empty end)
       else "header = \"Content-Type: application/json\"", "data-raw = \($body | quoted)" end
   ' 2>/dev/null) || qa_die "reading the writer credentials failed"
-unset QA_TOKEN
+writer_id=${config%%$'\n'*}
+config=${config#*$'\n'}
+writer_secret=${config%%$'\n'*}
+config=${config#*$'\n'}
+
+# Succeeds when $1 holds a protected value. Bash only: no value reaches a child.
+holds_protected() {
+  local value
+  for value in "$writer_id" "$writer_secret" "$QA_BOOTSTRAP_ID" "$QA_BOOTSTRAP_SECRET" "$QA_TOKEN"; do
+    [[ $1 == *"$value"* ]] && return 0
+  done
+  return 1
+}
+
+# Reads the body on stdin. When the whole text is UTF-8 holding one or more
+# JSON documents in the strict grammar (no NaN, Infinity or leading zeros), it
+# parses all of it first, then writes each decoded string and each object key
+# occurrence once, followed by a NUL (a NUL inside one only splits it, and no
+# protected value holds a NUL), and ends with J. Otherwise it writes only N.
+# Any other end, such as nesting too deep to parse, means the check did not run.
+BODY_DECODER='
+import json, re, sys
+class Obj(list): pass
+class Num: pass
+class NotJson(Exception): pass
+def refuse(name): raise NotJson(name)
+# Numbers are never converted, so no size limit on them can end the check.
+decoder = json.JSONDecoder(parse_constant=refuse, object_pairs_hook=Obj,
+                           parse_int=lambda s: Num(), parse_float=lambda s: Num())
+space = re.compile(r"[ \t\n\r]*")
+try:
+    text = sys.stdin.buffer.read().decode("utf-8")
+    docs, i = [], space.match(text).end()
+    while i < len(text):
+        doc, end = decoder.raw_decode(text, i)
+        docs.append(doc)
+        i = space.match(text, end).end()
+        # "01" is not two numbers: a number directly followed by another is not JSON.
+        if isinstance(doc, Num) and i == end and text[i:i + 1] in tuple("-0123456789"):
+            raise NotJson(i)
+except (UnicodeDecodeError, json.JSONDecodeError, NotJson):
+    docs = []
+if not docs:
+    sys.stdout.write("N")
+    sys.exit(0)
+out, todo = sys.stdout.buffer, docs[::-1]
+while todo:
+    value = todo.pop()
+    if isinstance(value, Obj):
+        for key, item in reversed(value):
+            todo.append(item)
+            todo.append(key)
+    elif isinstance(value, list):
+        todo.extend(reversed(value))
+    elif isinstance(value, str):
+        out.write(value.encode("utf-8", "surrogatepass") + b"\0")
+out.write(b"J")
+'
+
+# Succeeds when the body text $1 may be printed. Python decodes it on stdin;
+# its own diagnostics, which can quote the body, are discarded.
+body_is_clean() {
+  local part found=0 rc
+  ! holds_protected "$1" || return 1
+  while IFS= read -r -d '' part; do
+    ! holds_protected "$part" || found=1
+  done < <("$QA_PYTHON" -I -c "$BODY_DECODER" < <(printf '%s' "$1") 2>/dev/null)
+  wait "$!"
+  rc=$?
+  case "$rc:$part" in
+    # After N (not JSON) nothing was decoded: the text check is the whole check.
+    0:J | 0:N) [ "$found" -eq 0 ] ;;
+    *) return 1 ;;
+  esac
+}
 
 # --disable must come first; --proto limits the request to HTTPS and, without
-# --location, a redirect is returned, not followed. curl writes the status
-# code after the body on stdout; it is split off here and the body printed.
+# --location, a redirect is returned, not followed. curl's own stderr is
+# discarded, since it is not checked; --write-out appends a trailer to the body
+# on stdout: a newline, a random mark, curl's exit code and error message, a
+# newline and the status code. It is split off here. The body cannot know the
+# mark, so a last line without it is body text: curl ended before its trailer.
+mark=m$SRANDOM$SRANDOM$SRANDOM
 response=$(printf '%s\n' "$config" | "$QA_CURL" --disable --config - --proto =https --noproxy '*' \
-  --silent --show-error --max-time 120 --write-out '%{http_code}')
+  --silent --max-time 120 --write-out "\\n$mark %{exitcode} %{errormsg}\\n%{http_code}" 2>/dev/null)
 status=$?
 unset config
-[ "$status" -eq 0 ] || fail 5 "$cmd: the request did not complete"
-code=${response: -3}
-printf '%s' "${response:0:${#response}-3}"
+code=${response##*$'\n'}
+response=${response%$'\n'*}
+diagnostic=${response##*$'\n'}
+body=${response%$'\n'*}
+unset response
+if [ "$status" -ne 0 ]; then
+  if [[ $diagnostic =~ ^$mark\ ([0-9]+)\ (.+)$ ]]; then
+    # Check the line as it will be printed.
+    printf -v diagnostic 'curl: (%s) %s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    holds_protected "$diagnostic" || printf '%s\n' "$diagnostic" >&2
+  fi
+  fail 5 "$cmd: the request did not complete"
+fi
+if body_is_clean "$body"; then
+  printf '%s' "$body"
+else
+  printf '%s: %s: response body withheld\n' "${0##*/}" "$cmd" >&2
+fi
+unset body writer_id writer_secret QA_BOOTSTRAP_ID QA_BOOTSTRAP_SECRET QA_TOKEN
 [[ $code == 2[0-9][0-9] ]] || fail 4 "$cmd: HTTP $code"
 exit 0
