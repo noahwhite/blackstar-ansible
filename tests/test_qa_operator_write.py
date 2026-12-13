@@ -124,6 +124,9 @@ class RecordingServer:
         self.requests = []
         self.server_names = []
         self.response = (200, {}, b'{"fixture":"ok"}\n')
+        # With truncate set, the response announces more body than it sends
+        # and the connection closes after the payload.
+        self.truncate = False
         fixture = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -141,9 +144,10 @@ class RecordingServer:
                 self.send_response(status)
                 for key, value in headers.items():
                     self.send_header(key, value)
-                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Content-Length", str(len(payload) + (100 if fixture.truncate else 0)))
                 self.end_headers()
                 self.wfile.write(payload)
+                self.close_connection = fixture.truncate
 
             do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_CONNECT = handle_one
 
@@ -697,6 +701,178 @@ class WriterExitStatus(WriterCase):
         self.assertEqual(res.stdout, "")
         self.assertTrue(res.stderr.endswith(f"{NAME}: cell-retry: the request did not complete\n"), res.stderr)
         self.assertEqual(len(self.curl_calls()), 1)
+
+
+class WriterKeepsCredentialsPrivate(WriterCase):
+    """OFF-1904: no protected value in output or arguments; a body holding one is withheld.
+
+    Every protected value here carries a quote or a backslash, so its JSON-escaped
+    form differs from its text, and none matches a wrapper message."""
+
+    BOOT_ID = 'boot"id\\7'
+    BOOT_SECRET = 'boot\\"sec'
+    TOKEN = 'tok"en\\9'
+    WRITER = {WRITER_KEYS[0]: 'wid "x" \\y', WRITER_KEYS[1]: 'wsec\\\\ "z'}
+
+    def setUp(self):
+        super().setUp()
+        self.bootstrap.write_text(BOOTSTRAP.replace("'fixture-id'", f"'{self.BOOT_ID}'")
+                                  .replace('"fixture-secret"', f"'{self.BOOT_SECRET}'"))
+        self.values = dict(self.WRITER)
+        self.write_response(self.values)
+        self.protected = (self.BOOT_ID, self.BOOT_SECRET, self.TOKEN, *self.values.values())
+        every = " ".join(self.protected)
+        self._stub("infisical", f"""#!/bin/bash
+printf 'host=infisical\\x1f%s\\n' "$*" >> {self.requests}
+printf '%s\\n' '{every}' >&2
+case "$1" in
+  login)
+    [[ $INFISICAL_UNIVERSAL_AUTH_CLIENT_ID == '{self.BOOT_ID}' &&
+       $INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET == '{self.BOOT_SECRET}' ]] || exit 90
+    printf '%s\\n' '{self.TOKEN}' ;;
+  secrets)
+    [[ $INFISICAL_TOKEN == '{self.TOKEN}' ]] || exit 91
+    cat {self.response} ;;
+  *) exit 92 ;;
+esac
+[[ ! -e {self.tmp}/fail-$1 ]]
+""")
+
+    def run_with(self, status, payload, truncate=False):
+        self.requests.write_text("")
+        self.origin.requests.clear()
+        self.origin.response = (status, {}, payload)
+        self.origin.truncate = truncate
+        return self.run_writer("cell-retry", HOST)
+
+    def assert_no_leak(self, res):
+        for value in self.protected:
+            for name, channel in (("stdout", res.stdout), ("stderr", res.stderr),
+                                  ("arguments", self.request_log()), ("wrapper arguments", " ".join(res.args))):
+                self.assertNotIn(value, channel, f"{value!r} in {name}")
+
+    def assert_withheld(self, res, status, nul=False):
+        self.assert_no_leak(res)
+        self.assertEqual(res.stdout, "")
+        stderr = res.stderr
+        if nul:
+            # Bash's own note that command substitution dropped the NUL, as before OFF-1904.
+            warning, stderr = stderr.split("\n", 1)
+            self.assertRegex(warning, r": warning: command substitution: ignored null byte in input$")
+        withheld = f"{NAME}: cell-retry: response body withheld\n"
+        if 200 <= status < 300:
+            self.assertEqual((res.returncode, stderr), (0, withheld))
+        else:
+            self.assertEqual((res.returncode, stderr), (4, withheld + f"{NAME}: cell-retry: HTTP {status}\n"))
+        self.assertEqual(len(self.origin.requests), 1)
+
+    def assert_printed(self, res, text):
+        self.assert_no_leak(res)
+        self.assertEqual((res.returncode, res.stdout), (0, text), res.stderr)
+        self.assertNotIn("withheld", res.stderr)
+
+    @staticmethod
+    def escaped(value):
+        return json.dumps(value)[1:-1]
+
+    def test_ac1_no_protected_value_on_a_grammar_refusal(self):
+        self.assert_no_leak(self.assert_refused("cell-retry", HOST, "extra"))
+
+    def test_ac1_no_protected_value_on_a_credential_failure(self):
+        # The Infisical stub writes every protected value to its stderr.
+        for command in ("login", "secrets"):
+            with self.subTest(command=command):
+                failure = self.tmp / f"fail-{command}"
+                failure.touch()
+                res = self.run_with(200, b"{}")
+                failure.unlink()
+                self.assertEqual(res.returncode, 1, res.stderr)
+                self.assert_no_leak(res)
+                self.assertEqual(self.origin.requests, [])
+
+    def test_ac1_ac3_an_echoed_value_is_withheld_on_2xx_and_on_error(self):
+        for value in self.protected:
+            for form in ("text", "json-escaped"):
+                payload = (f"echo {value} end" if form == "text"
+                           else json.dumps({"echo": value})).encode()
+                if form == "json-escaped":
+                    self.assertNotIn(value.encode(), payload)
+                for status in (200, 500):
+                    with self.subTest(value=value, form=form, status=status):
+                        self.assert_withheld(self.run_with(status, payload), status)
+
+    def test_ac1_ac3_a_dropped_connection_after_both_writer_values_prints_no_body(self):
+        payload = " ".join(self.values.values()).encode()
+        res = self.run_with(200, payload, truncate=True)
+        self.assert_no_leak(res)
+        self.assertEqual((res.returncode, res.stdout), (5, ""))
+        self.assertTrue(res.stderr.endswith(f"{NAME}: cell-retry: the request did not complete\n"), res.stderr)
+        self.assertIn("curl: (18)", res.stderr)
+
+    def test_ac1_curl_stderr_never_carries_a_protected_value(self):
+        stub = self.bin / "curl"
+        every = " ".join(self.protected)
+        stub.write_text(stub.read_text().replace("exec ", f"printf '%s\\n' '{every}' >&2\nexec ", 1))
+        self.assert_printed(self.run_with(200, b'{"ok":1}'), '{"ok":1}')
+        # A failed request keeps curl's clean diagnostic.
+        (self.tmp / "no-cacert").touch()
+        res = self.run_with(200, b"{}")
+        self.assert_no_leak(res)
+        self.assertEqual(res.returncode, 5)
+        self.assertIn("curl: (60)", res.stderr)
+
+    def test_ac1_a_curl_error_message_holding_a_protected_value_is_not_printed(self):
+        # A client that fails and reports a writer value in its error message.
+        self._stub("curl", f"""#!/bin/bash
+{{ printf 'host=curl'; printf '\\x1f%s' "$@"; printf '\\n'; }} >> {self.requests}
+cat > /dev/null
+printf '%s\\n%s %s\\n000' 'partial' 7 'failed near {self.values[WRITER_KEYS[1]]}'
+exit 7
+""")
+        res = self.run_with(200, b"{}")
+        self.assert_no_leak(res)
+        self.assertEqual((res.returncode, res.stdout, res.stderr),
+                         (5, "", f"{NAME}: cell-retry: the request did not complete\n"))
+
+    def test_ac3_a_body_without_a_protected_value_is_printed_json_or_not(self):
+        for payload in ('{"status":"done","a":["x"]}\n', "plain text, not JSON\n", '{"a":1} {"b":"two"}', ""):
+            with self.subTest(payload=payload):
+                self.assert_printed(self.run_with(200, payload.encode()), payload)
+        res = self.run_with(500, b'{"error":"fixture"}')
+        self.assertEqual((res.returncode, res.stdout), (4, '{"error":"fixture"}'))
+        self.assertEqual(res.stderr, f"{NAME}: cell-retry: HTTP 500\n")
+
+    def test_ac3_a_nul_byte_is_dropped_from_a_printed_body(self):
+        res = self.run_with(200, b'{"a":"b"}\x00 tail')
+        self.assert_printed(res, '{"a":"b"} tail')
+
+    def test_ac3_withholds_an_escaped_value_under_a_repeated_key(self):
+        value = self.values[WRITER_KEYS[1]]
+        payload = '{"k":"first","k":"%s","k":"last"}' % self.escaped(value)
+        self.assert_withheld(self.run_with(200, payload.encode()), 200)
+
+    def test_ac3_withholds_an_escaped_value_in_an_object_key(self):
+        payload = '{"%s":1}' % self.escaped(self.TOKEN)
+        self.assert_withheld(self.run_with(200, payload.encode()), 200)
+
+    def test_ac3_withholds_a_value_split_by_a_nul_byte(self):
+        value = self.values[WRITER_KEYS[0]].encode()
+        self.assert_withheld(self.run_with(200, b"x " + value[:3] + b"\x00" + value[3:] + b" y"), 200, nul=True)
+
+    def test_ac3_withholds_a_value_in_a_body_that_is_not_json(self):
+        self.assert_withheld(self.run_with(403, f"denied: {self.BOOT_SECRET} <html>".encode()), 403)
+
+    def test_ac3_withholds_an_escaped_value_in_a_later_json_document(self):
+        payload = '{"a":1}\n["ok","%s"]\n' % self.escaped(self.BOOT_ID)
+        self.assert_withheld(self.run_with(200, payload.encode()), 200)
+
+    def test_ac3_withholds_the_body_when_the_check_cannot_run(self):
+        # jq still builds the request and reads the credentials; only the body check fails.
+        stub = self.bin / "jq"
+        stub.write_text(stub.read_text().replace("exec ", '[[ $* != *--stream* ]] || exit 3\nexec ', 1))
+        for status in (200, 500):
+            with self.subTest(status=status):
+                self.assert_withheld(self.run_with(status, b'{"status":"clean"}'), status)
 
 
 class WriterRefuses(WriterCase):

@@ -83,7 +83,9 @@ qa_is_listed_key() {
 }
 
 # Read the bootstrap credential file as data (never sourced) into shell-local
-# variables, then log in. Sets QA_TOKEN (not exported). Accepts only the subset
+# variables, then log in. Sets QA_TOKEN (not exported). With the argument keep,
+# also sets QA_BOOTSTRAP_ID and QA_BOOTSTRAP_SECRET (not exported), for a
+# caller that checks its output for them. Accepts only the subset
 # of shell assignment syntax that reads the same here as under the canary's
 # sourcing, as an allowlist:
 #   - blank lines, comment lines, leading spaces and tabs, an `export ` prefix;
@@ -157,6 +159,7 @@ qa_login() {
   QA_TOKEN=$(INFISICAL_UNIVERSAL_AUTH_CLIENT_ID="$cid" INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET="$csec" \
     "$QA_INFISICAL" login --method=universal-auth --domain="$QA_DOMAIN" --plain --silent 2>/dev/null)
   local rc=$?
+  [ "$1" != keep ] || QA_BOOTSTRAP_ID=$cid QA_BOOTSTRAP_SECRET=$csec
   csec=""
   [ "$rc" -eq 0 ] && [ -n "$QA_TOKEN" ] || qa_die "Infisical login failed"
 }

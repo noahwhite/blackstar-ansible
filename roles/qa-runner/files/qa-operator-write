@@ -28,11 +28,24 @@
 # CF-Access-Client-Secret headers. curl reads the request from a configuration
 # this wrapper builds and passes on its stdin, after --disable, so no rc file,
 # netrc, proxy or CA setting the caller could reach applies; redirects are
-# never followed. The response body goes to stdout.
+# never followed.
+#
+# Protected values (OFF-1904): the two writer values, the Infisical bootstrap
+# client ID and secret, and the run-time access token. None is ever a process
+# argument or printed: they reach a child only on stdin or in its environment,
+# and the diagnostics of every child are discarded, except curl's error
+# message, which is printed as "curl: (<code>) <message>" only when it holds no
+# protected value. The response body, NUL bytes removed, goes to stdout only
+# after a check finds no protected value in that text and, when the whole text
+# is one or more JSON documents, in any decoded string or object key, those
+# under repeated keys included; jq decodes on stdin, and the matching is done
+# in Bash. When the check finds one or cannot run, no body is printed and
+# stderr gets "qa-operator-write: <command>: response body withheld". When no
+# response completes, no body is printed.
 #
 # Exit status: 0 when the request completes with a 2xx response; 1 for grammar
 # refusal or credential failure; 4 for any other response; 5 when no response
-# completes.
+# completes. Withholding the body changes none of these.
 QA_LIB=/usr/local/lib/officina-qa/qa-lib.sh
 # shellcheck source=qa-lib.sh
 . "$QA_LIB" || exit 1
@@ -177,15 +190,17 @@ QA_ENV_FILE=/etc/officina-qa/writer-infisical.env
 [[ ! -L $QA_ENV_FILE && -f $QA_ENV_FILE && -r $QA_ENV_FILE ]] || qa_die "cannot read the writer credential file"
 # Root can pass -r even when the owner read bit is clear.
 [[ $(stat -c %A -- "$QA_ENV_FILE") == -r* ]] || qa_die "writer credential file lacks owner read permission"
-qa_login
+qa_login keep
 
 # Read both keys in one folder lookup. Validate the decoded strings inside
 # jq before Bash can discard NULs or strip trailing newlines, and build the
 # curl configuration there: each value goes in double quotes with only '\'
 # and '"' escaped, which curl reads back as the exact value. A value with a
 # leading or trailing space (or only spaces) is refused: the server would trim
-# it, and curl drops a header whose value is all spaces. Discard
-# diagnostics, and fail even if the CLI fails after writing valid JSON.
+# it, and curl drops a header whose value is all spaces. The two values also
+# come first, one per line, for the body check; they hold no control
+# character, so a newline ends each. Discard diagnostics, and fail even if the
+# CLI fails after writing valid JSON.
 set -o pipefail
 config=$(INFISICAL_TOKEN="$QA_TOKEN" "$QA_INFISICAL" secrets --projectId="$QA_PROJECT" \
   --env="$QA_ENVIRONMENT" --path="$QA_FOLDER" --domain="$QA_DOMAIN" --silent --output json 2>/dev/null |
@@ -197,24 +212,78 @@ config=$(INFISICAL_TOKEN="$QA_TOKEN" "$QA_INFISICAL" secrets --projectId="$QA_PR
         then .[0] else error("invalid \($key)") end;
     def quoted: "\"" + (gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\"";
     if length == 1 and (.[0] | type == "array") then .[0] else error("not one array") end
-    | "url = \($url | quoted)",
+    | value("QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_ID") as $id
+    | value("QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_SECRET") as $secret
+    | $id, $secret,
+      "url = \($url | quoted)",
       "request = \($method | quoted)",
-      "header = \("CF-Access-Client-Id: " + value("QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_ID") | quoted)",
-      "header = \("CF-Access-Client-Secret: " + value("QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_SECRET") | quoted)",
+      "header = \("CF-Access-Client-Id: " + $id | quoted)",
+      "header = \("CF-Access-Client-Secret: " + $secret | quoted)",
       if $body == "" then (if $method == "POST" then "header = \"Content-Length: 0\"" else empty end)
       else "header = \"Content-Type: application/json\"", "data-raw = \($body | quoted)" end
   ' 2>/dev/null) || qa_die "reading the writer credentials failed"
-unset QA_TOKEN
+writer_id=${config%%$'\n'*}
+config=${config#*$'\n'}
+writer_secret=${config%%$'\n'*}
+config=${config#*$'\n'}
+
+# Succeeds when $1 holds a protected value. Bash only: no value reaches a child.
+holds_protected() {
+  local value
+  for value in "$writer_id" "$writer_secret" "$QA_BOOTSTRAP_ID" "$QA_BOOTSTRAP_SECRET" "$QA_TOKEN"; do
+    [[ $1 == *"$value"* ]] && return 0
+  done
+  return 1
+}
+
+# Succeeds when the body text $1 may be printed. jq reads it on stdin and
+# writes each decoded string and object key followed by a NUL (a NUL inside
+# one only splits it, and no protected value holds a NUL), then J when the
+# whole text parsed as JSON or N when it did not; its own diagnostics, which
+# can quote the body, are discarded. Any other end means the check did not
+# run.
+body_is_clean() {
+  local part found=0 rc
+  ! holds_protected "$1" || return 1
+  while IFS= read -r -d '' part; do
+    ! holds_protected "$part" || found=1
+  done < <("$QA_JQ" -nj --stream '
+    try ((inputs | select(length == 2) | (.[0][] | strings), (.[1] | strings) | ., "\u0000"), "J")
+    catch "N"' < <(printf '%s' "$1") 2>/dev/null)
+  wait "$!"
+  rc=$?
+  case "$rc:$part" in
+    0:J) [ "$found" -eq 0 ] ;;
+    0:N) return 0 ;; # not JSON: the text check above is the whole check
+    *) return 1 ;;
+  esac
+}
 
 # --disable must come first; --proto limits the request to HTTPS and, without
-# --location, a redirect is returned, not followed. curl writes the status
-# code after the body on stdout; it is split off here and the body printed.
+# --location, a redirect is returned, not followed. curl's own stderr is
+# discarded, since it is not checked; --write-out appends a newline, curl's
+# exit code and error message, a newline and the status code to the body on
+# stdout, and they are split off here.
 response=$(printf '%s\n' "$config" | "$QA_CURL" --disable --config - --proto =https --noproxy '*' \
-  --silent --show-error --max-time 120 --write-out '%{http_code}')
+  --silent --max-time 120 --write-out '\n%{exitcode} %{errormsg}\n%{http_code}' 2>/dev/null)
 status=$?
 unset config
-[ "$status" -eq 0 ] || fail 5 "$cmd: the request did not complete"
-code=${response: -3}
-printf '%s' "${response:0:${#response}-3}"
+code=${response##*$'\n'}
+response=${response%$'\n'*}
+diagnostic=${response##*$'\n'}
+body=${response%$'\n'*}
+unset response
+if [ "$status" -ne 0 ]; then
+  if [[ $diagnostic =~ ^([0-9]+)\ (.+)$ ]] && ! holds_protected "$diagnostic"; then
+    printf 'curl: (%s) %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" >&2
+  fi
+  fail 5 "$cmd: the request did not complete"
+fi
+if body_is_clean "$body"; then
+  printf '%s' "$body"
+else
+  printf '%s: %s: response body withheld\n' "${0##*/}" "$cmd" >&2
+fi
+unset body writer_id writer_secret QA_BOOTSTRAP_ID QA_BOOTSTRAP_SECRET QA_TOKEN
 [[ $code == 2[0-9][0-9] ]] || fail 4 "$cmd: HTTP $code"
 exit 0
