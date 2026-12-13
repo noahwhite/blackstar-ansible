@@ -374,6 +374,9 @@ esac
         if body is None:
             self.assertEqual(request["body"], b"", words)
             self.assertIsNone(headers.get("Content-Type"), words)
+            # A bodyless POST states its zero length (RFC 9110 section 8.6); a GET sends none.
+            self.assertEqual(headers.get_all("Content-Length"),
+                             ["0"] if method == "POST" else None, words)
         else:
             self.assertEqual(json.loads(request["body"]), body, words)
             self.assertEqual(headers.get_all("Content-Type"), ["application/json"], words)

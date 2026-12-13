@@ -201,7 +201,7 @@ config=$(INFISICAL_TOKEN="$QA_TOKEN" "$QA_INFISICAL" secrets --projectId="$QA_PR
       "request = \($method | quoted)",
       "header = \("CF-Access-Client-Id: " + value("QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_ID") | quoted)",
       "header = \("CF-Access-Client-Secret: " + value("QA_OPERATOR_WRITE_CF_ACCESS_CLIENT_SECRET") | quoted)",
-      if $body == "" then empty
+      if $body == "" then (if $method == "POST" then "header = \"Content-Length: 0\"" else empty end)
       else "header = \"Content-Type: application/json\"", "data-raw = \($body | quoted)" end
   ' 2>/dev/null) || qa_die "reading the writer credentials failed"
 unset QA_TOKEN
