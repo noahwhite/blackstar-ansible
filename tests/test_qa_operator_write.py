@@ -382,6 +382,8 @@ esac
 class WriterCredentials(WriterCase):
     def assert_failed(self, calls):
         self.requests.write_text("")
+        self.origin.requests.clear()
+        self.origin.server_names.clear()
         res = self.run_writer("me")
         self.assert_private(res)
         self.assert_no_request()
