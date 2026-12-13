@@ -977,6 +977,12 @@ kill -KILL $$
             with self.subTest(payload=payload):
                 self.assert_printed(self.run_with(200, payload.encode()), payload)
 
+    def test_ac3_withholds_an_escaped_value_in_a_document_right_after_a_number(self):
+        value = self.escaped(self.values[WRITER_KEYS[1]])
+        for payload in ('1{"k":"%s"}' % value, '1"%s"' % value, '1["%s"]' % value):
+            with self.subTest(payload=payload):
+                self.assert_withheld(self.run_with(200, payload.encode()), 200)
+
     def test_ac3_withholds_an_escaped_value_beside_a_very_long_number(self):
         # Valid JSON however many digits a number has.
         value = self.escaped(self.values[WRITER_KEYS[1]])

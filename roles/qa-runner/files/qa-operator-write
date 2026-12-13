@@ -262,8 +262,8 @@ try:
         doc, end = decoder.raw_decode(text, i)
         docs.append(doc)
         i = space.match(text, end).end()
-        # "01" is not two numbers: a number must be followed by space or the end.
-        if isinstance(doc, Num) and i == end and i < len(text):
+        # "01" is not two numbers: a number directly followed by another is not JSON.
+        if isinstance(doc, Num) and i == end and text[i:i + 1] in tuple("-0123456789"):
             raise NotJson(i)
 except (UnicodeDecodeError, json.JSONDecodeError, NotJson):
     docs = []
