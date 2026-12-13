@@ -166,6 +166,7 @@ case "$cmd" in
     [ "$cmd" = tenant-deprovision ] || path=/provisioning/deprovision-retry
     fields=(--arg tenantId "${pos[0]}" --arg env "${env:-dev}")
     ;;
+  *) qa_die "$cmd: no request contract" ;;
 esac
 body=
 if [ "${#fields[@]}" -gt 0 ]; then
@@ -190,7 +191,7 @@ config=$(INFISICAL_TOKEN="$QA_TOKEN" "$QA_INFISICAL" secrets --projectId="$QA_PR
     def value($key):
       map(select(.secretKey == $key) | .secretValue)
       | if length == 1 and (.[0] | type == "string" and length > 0
-          and (explode | all(. >= 32 and . != 127)))
+          and (explode | all(. >= 32 and . != 127)) and test("[^ ]"))
         then .[0] else error("invalid \($key)") end;
     def quoted: "\"" + (gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\"";
     if length == 1 and (.[0] | type == "array") then .[0] else error("not one array") end

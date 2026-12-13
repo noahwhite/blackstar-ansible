@@ -437,7 +437,8 @@ class WriterCredentials(WriterCase):
         for key in WRITER_KEYS:
             self.write_response({k: v for k, v in self.values.items() if k != key})
             self.assert_failed(["login", "secrets"])
-            for value in ("", None, "a\0b", "a\r", "a\n", "a\tb", "\x01a", "a\x1f", "a\x7f"):
+            # An all-space value would make curl drop the header, so it is refused too.
+            for value in ("", None, " ", "   ", "a\0b", "a\r", "a\n", "a\tb", "\x01a", "a\x1f", "a\x7f"):
                 with self.subTest(key=key, value=value):
                     self.write_response({**self.values, key: value})
                     self.assert_failed(["login", "secrets"])
@@ -573,7 +574,7 @@ class WriterFixedOrigin(WriterCase):
                 with self.subTest(status=status, location=location):
                     self.origin.response = (status, {"Location": location}, b"moved\n")
                     res = self.run_once("job-resume", "job-42")
-                    self.assertNotEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual(res.returncode, 4, res.stderr)
                     self.assertEqual(len(self.origin.requests), 1, [r["path"] for r in self.origin.requests])
                     self.assertEqual(self.origin.requests[0]["path"], "/api/admin/provisioning/jobs/job-42/resume")
                     self.assertEqual(self.origin.server_names, [ORIGIN_HOST])
@@ -617,6 +618,22 @@ class WriterFixedOrigin(WriterCase):
         self.assertEqual(self.origin.requests, [])
         self.assertEqual(proxy.requests, [])
 
+    def test_ac2_each_caller_trust_setting_alone_is_ignored(self):
+        # Each variable would make curl trust the stand-in's certificate on its
+        # own, so each is tried alone without the stub's trust anchor.
+        cert = CERT_DIR / "cert.pem"
+        hashed = self.tmp / "hashed-certs"
+        hashed.mkdir()
+        subject_hash = subprocess.run(["openssl", "x509", "-hash", "-noout", "-in", str(cert)],
+                                      capture_output=True, text=True, check=True).stdout.strip()
+        (hashed / f"{subject_hash}.0").symlink_to(cert)
+        (self.tmp / "no-cacert").touch()
+        for name, value in (("CURL_CA_BUNDLE", cert), ("SSL_CERT_FILE", cert), ("SSL_CERT_DIR", hashed)):
+            with self.subTest(name=name):
+                res = self.run_once("me", env={name: str(value)})
+                self.assertEqual(res.returncode, 5, res.stderr)
+                self.assertEqual(self.origin.requests, [])
+
     def test_ac2_caller_arguments_cannot_name_another_destination(self):
         # A word naming another host, URL or option is refused before any
         # request; every accepted form is checked against the origin above.
@@ -650,7 +667,7 @@ class WriterExitStatus(WriterCase):
             with self.subTest(status=status):
                 payload = b"" if status == 304 else b'{"error":"fixture"}\n'
                 res = self.run_with(status, payload)
-                self.assertNotEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.returncode, 4, res.stderr)
                 self.assertEqual(res.stdout, payload.decode())
                 self.assertEqual(res.stderr, f"{NAME}: cell-retry: HTTP {status}\n")
                 self.assertEqual(len(self.origin.requests), 1)
@@ -660,7 +677,7 @@ class WriterExitStatus(WriterCase):
         self.origin.close()
         self.requests.write_text("")
         res = self.run_writer("cell-retry", HOST)
-        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(res.returncode, 5)
         self.assertEqual(res.stdout, "")
         self.assertTrue(res.stderr.endswith(f"{NAME}: cell-retry: the request did not complete\n"), res.stderr)
         self.assertEqual(len(self.curl_calls()), 1)
