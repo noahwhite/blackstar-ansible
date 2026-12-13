@@ -5,9 +5,10 @@ Deployment review of "Send allowlisted QA writer requests only to the fixed dev-
 - Build: blackstar-ansible `main` fe22061 (merge of PR #78, reviewed head 67398c8), applied by the owner's `qa-runner.yml` run.
   The deployed `/usr/local/sbin/qa-operator-write`, `/usr/local/sbin/qa-operator-dispatcher`, `/usr/local/lib/officina-qa/qa-lib.sh` and `/etc/sudoers.d/officina-qa-operator` are byte-identical (SHA-256) to fe22061.
 - Environment: `officina-qa-runner-1` (QA runner, dev tier), reached as root over Tailscale SSH; every `qa-operator` run went through `runuser`.
-- Fixtures: none; every credential value was a synthetic stand-in, and no QA probe read a real credential.
+- Fixtures: none; every writer credential value was a synthetic stand-in, and no writer probe read a real credential.
   The stand-in writer ID and secret carry double quotes, backslashes, runs of spaces and `#;=`.
   The writer bootstrap file `/etc/officina-qa/writer-infisical.env` is absent on the host, as delivered (OFF-1702).
+  Only the `qa-canary` regression run read `infisical.env`, through root-owned code, to log in to Infisical and read its read-only lane credentials.
 - Method: the unmodified deployed wrapper, dispatcher, library, sudoers entry and `/usr/bin/curl` 8.5.0 ran inside `unshare --mount --net --propagation private`, a namespace with loopback only.
   These stand-ins were bind-mounted in the namespace only: an Infisical CLI stub, the writer bootstrap file, an `/etc/hosts` that points `admin.dev-officina.work` and `evil.example` at 127.0.0.1, the system CA bundle plus a stand-in CA, and a `/root` holding hostile `.curlrc`, `.config/curlrc` and `.netrc` files.
   A recording HTTPS stand-in origin on 127.0.0.1:443 logged each request's method, target, headers, body and TLS server name (SNI), and a TCP trap on 127.0.0.1:3128 logged any proxy connection.
