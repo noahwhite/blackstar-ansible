@@ -1,27 +1,35 @@
 #!/usr/bin/env python3
-"""OFF-1892: the QA writer wrapper behind the qa-operator dispatcher.
+"""OFF-1892, OFF-1895: the QA writer wrapper behind the qa-operator dispatcher.
 
 The root-owned wrapper /usr/local/sbin/qa-operator-write is the one program the
 qa-operator sudoers entry grants. The dispatcher hands it the validated command
 as one argv word per command word; the wrapper scrubs its environment through
 the QA wrapper library and validates the command grammar again, stricter than
 the dispatcher, refusing everything outside it before any Infisical lookup and
-before any request.
+before any request. A valid command becomes one fixed request to the dev-tier
+admin origin, sent with curl (OFF-1895).
 
 These tests run the real wrapper file, directly and through the real dispatcher's
 sudo handoff, against stubs that record their host, arguments and stdin, and
-check the role task that installs it.
+check the role task that installs it. The curl stub records its arguments and
+stdin, then runs the real curl against a local TLS server that stands in for
+the admin origin and records each request it receives, including its TLS
+server name; the stub only adds the routing and the trust anchor for that
+server, so every other client setting is the wrapper's own.
 
 Run with
     python3 -m unittest discover -s tests -v
 """
+import http.server
 import json
 import os
 import pathlib
 import re
 import shutil
+import ssl
 import subprocess
 import tempfile
+import threading
 import unittest
 
 import yaml
@@ -35,32 +43,126 @@ SUDOERS = FILES / "sudoers-officina-qa-operator"
 WRAPPER_PATH = "/usr/local/sbin/qa-operator-write"
 LIB_PATH = "/usr/local/lib/officina-qa/qa-lib.sh"
 NAME = "qa-operator-write"
+ORIGIN_HOST = "admin.dev-officina.work"
+OTHER_HOST = "other.example"
+CURL = "/usr/bin/curl"
+HOST = "qa-cell-01.dev.example"
 
-# Every allowlisted command with one valid word per argument position.
-COMMANDS = [
-    ["me"],
-    ["cell-create", "small-1", "home"],
-    ["cell-create", "small-1", "home", "large"],
-    ["cell-retry", "qa-cell-01.dev.example"],
-    ["cell-delete-failed", "qa-cell-01.dev.example", "--remove-backups"],
-    ["cell-delete-failed", "qa-cell-01.dev.example", "--keep-backups"],
-    ["cell-remove", "qa-cell-01.dev.example", "--remove-backups"],
-    ["cell-remove", "qa-cell-01.dev.example", "--keep-backups"],
-    ["job-resume", "job-42"],
-    ["qa-cancel-run", "job-42", "deploy"],
-    ["tenant-deprovision", "t-77"],
-    ["deprovision-retry", "t-77"],
+# The request contract: every allowlisted command in every option form, with
+# the method, the path under https://admin.dev-officina.work/api/admin and the
+# JSON body (None: no body) its row of the OFF-1895 contract table lists.
+CONTRACT = [
+    (["me"], "GET", "/me", None),
+    (["cell-create", "small-1", "home"], "POST", "/provisioning/cell-create",
+     {"env": "dev", "jurisdiction": "home", "shape": "small-1"}),
+    (["cell-create", "small-1", "home", "large"], "POST", "/provisioning/cell-create",
+     {"env": "dev", "jurisdiction": "home", "shape": "small-1", "instanceSize": "large"}),
+    (["cell-retry", HOST], "POST", "/provisioning/cell-retry", {"hostName": HOST, "env": "dev"}),
+    (["cell-delete-failed", HOST, "--remove-backups"], "POST", "/provisioning/cell-delete-failed",
+     {"hostName": HOST, "env": "dev", "removeBackups": True}),
+    (["cell-delete-failed", HOST, "--keep-backups"], "POST", "/provisioning/cell-delete-failed",
+     {"hostName": HOST, "env": "dev", "removeBackups": False}),
+    (["cell-remove", HOST, "--remove-backups"], "POST", "/provisioning/cell-remove",
+     {"hostName": HOST, "env": "dev", "removeBackups": True}),
+    (["cell-remove", HOST, "--keep-backups"], "POST", "/provisioning/cell-remove",
+     {"hostName": HOST, "env": "dev", "removeBackups": False}),
+    (["job-resume", "job-42"], "POST", "/provisioning/jobs/job-42/resume", None),
+    (["qa-cancel-run", "job-42", "deploy"], "POST", "/provisioning/jobs/job-42/qa-cancel-run",
+     {"afterStep": "deploy"}),
+    (["tenant-deprovision", "t-77"], "POST", "/provisioning/deprovision", {"tenantId": "t-77", "env": "dev"}),
+    (["deprovision-retry", "t-77"], "POST", "/provisioning/deprovision-retry", {"tenantId": "t-77", "env": "dev"}),
     # The --env forms, both values.
-    ["cell-create", "small-1", "home", "--env", "dev"],
-    ["cell-create", "small-1", "home", "large", "--env", "devstage"],
-    ["tenant-deprovision", "t-77", "--env", "dev"],
-    ["tenant-deprovision", "t-77", "--env", "devstage"],
-    ["deprovision-retry", "t-77", "--env", "dev"],
-    ["deprovision-retry", "t-77", "--env", "devstage"],
+    (["cell-create", "small-1", "home", "--env", "dev"], "POST", "/provisioning/cell-create",
+     {"env": "dev", "jurisdiction": "home", "shape": "small-1"}),
+    (["cell-create", "small-1", "home", "--env", "devstage"], "POST", "/provisioning/cell-create",
+     {"env": "devstage", "jurisdiction": "home", "shape": "small-1"}),
+    (["cell-create", "small-1", "home", "large", "--env", "dev"], "POST", "/provisioning/cell-create",
+     {"env": "dev", "jurisdiction": "home", "shape": "small-1", "instanceSize": "large"}),
+    (["cell-create", "small-1", "home", "large", "--env", "devstage"], "POST", "/provisioning/cell-create",
+     {"env": "devstage", "jurisdiction": "home", "shape": "small-1", "instanceSize": "large"}),
+    (["tenant-deprovision", "t-77", "--env", "dev"], "POST", "/provisioning/deprovision",
+     {"tenantId": "t-77", "env": "dev"}),
+    (["tenant-deprovision", "t-77", "--env", "devstage"], "POST", "/provisioning/deprovision",
+     {"tenantId": "t-77", "env": "devstage"}),
+    (["deprovision-retry", "t-77", "--env", "dev"], "POST", "/provisioning/deprovision-retry",
+     {"tenantId": "t-77", "env": "dev"}),
+    (["deprovision-retry", "t-77", "--env", "devstage"], "POST", "/provisioning/deprovision-retry",
+     {"tenantId": "t-77", "env": "devstage"}),
 ]
+# Every allowlisted command with one valid word per argument position.
+COMMANDS = [words for words, *_ in CONTRACT]
 
 # All stubs record their name and arguments. Only request stubs record stdin.
 REQUEST_PROGRAMS = ("infisical", "curl", "wget", "jq", "setpriv", "sudo", "ssh", "nc")
+CERT_DIR = None
+
+
+def setUpModule():
+    # One self-signed certificate for the stand-in origin, valid for both names
+    # a redirect test uses; the curl stub trusts it, nothing else does.
+    global CERT_DIR
+    CERT_DIR = pathlib.Path(tempfile.mkdtemp())
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+         "-keyout", str(CERT_DIR / "key.pem"), "-out", str(CERT_DIR / "cert.pem"),
+         "-subj", f"/CN={ORIGIN_HOST}", "-addext", f"subjectAltName=DNS:{ORIGIN_HOST},DNS:{OTHER_HOST}"],
+        check=True, capture_output=True, timeout=60,
+    )
+
+
+def tearDownModule():
+    shutil.rmtree(CERT_DIR, ignore_errors=True)
+
+
+class RecordingServer:
+    """An HTTP server that records every request and answers with self.response.
+
+    With tls=True it serves the stand-in origin's certificate and records the
+    TLS server name of each connection in self.server_names."""
+
+    def __init__(self, tls=True):
+        self.requests = []
+        self.server_names = []
+        self.response = (200, {}, b'{"fixture":"ok"}\n')
+        fixture = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def handle_one(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                fixture.requests.append({
+                    "method": self.command,
+                    "path": self.path,
+                    "headers": self.headers,
+                    "body": self.rfile.read(length) if length else b"",
+                })
+                status, headers, payload = fixture.response
+                self.send_response(status)
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_CONNECT = handle_one
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if tls:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(CERT_DIR / "cert.pem", CERT_DIR / "key.pem")
+            context.sni_callback = lambda sock, name, ctx: self.server_names.append(name)
+            self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
 BOOTSTRAP = """QA_INFISICAL_HOST=https://example.invalid
 QA_INFISICAL_PROJECT_ID=officina
 QA_INFISICAL_ENV=dev
@@ -115,6 +217,11 @@ class WriterCase(unittest.TestCase):
         # The stub directory goes first on the wrapper's fixed PATH, so any
         # request program looked up by name reaches a recording stub.
         lib = replace_once(lib, "export PATH=/usr/local/bin:", f"export PATH={self.bin}:/usr/local/bin:")
+        # The wrapper's fixed HOME=/root, moved into the temp tree so a test can
+        # plant the client rc and netrc files root's home would hold.
+        self.root_home = self.tmp / "root"
+        self.root_home.mkdir()
+        lib = replace_once(lib, " HOME=/root ", f" HOME={self.root_home} ")
         (self.tmp / "infisical.env").write_text("QA_INFISICAL_CLIENT_SECRET=never-read\n")
         self.lib = self.tmp / "qa-lib.sh"
         self.lib.write_text(lib)
@@ -123,8 +230,24 @@ class WriterCase(unittest.TestCase):
         self.bootstrap.write_text(BOOTSTRAP)
         self.bootstrap.chmod(0o600)
         text = replace_constant(WRITER.read_text(), "QA_LIB", str(self.lib))
+        text = replace_constant(text, "QA_CURL", str(self.bin / "curl"))
         self.writer.write_text(text.replace("/etc/officina-qa/writer-infisical.env", str(self.bootstrap)))
         self.writer.chmod(0o755)
+        # The stand-in admin origin, and the client stub in front of the real
+        # curl: it records its arguments and stdin, then adds only the routing
+        # of both names to the stand-in and (unless no-cacert exists) trust in
+        # its certificate, so the wrapper's own settings decide everything else.
+        self.origin = RecordingServer()
+        self.addCleanup(self.origin.close)
+        self.curl_stdin = self.tmp / "curl.stdin"
+        self._stub("curl", f"""#!/bin/bash
+{{ printf 'host=curl'; printf '\\x1f%s' "$@"; printf '\\n'; }} >> {self.requests}
+cat > {self.curl_stdin}
+trust=(--cacert {CERT_DIR / "cert.pem"})
+[ ! -e {self.tmp}/no-cacert ] || trust=()
+exec {CURL} "$@" --connect-to {ORIGIN_HOST}:443:127.0.0.1:{self.origin.port} \\
+  --connect-to {OTHER_HOST}:443:127.0.0.1:{self.origin.port} "${{trust[@]}}" < {self.curl_stdin}
+""")
         self.response = self.tmp / "response.json"
         self.values = dict(zip(WRITER_KEYS, PROTECTED[-2:]))
         self.write_response(self.values)
@@ -175,11 +298,19 @@ esac
     def request_log(self):
         return self.requests.read_text()
 
+    def curl_calls(self):
+        return [line.split("\x1f")[1:] for line in self.request_log().splitlines() if line.startswith("host=curl\x1f")]
+
     def assert_private(self, res):
+        # The writer values reach curl only on its stdin, never its arguments.
         for value in PROTECTED:
             for channel in (res.stdout, res.stderr, self.request_log(), *res.args):
                 self.assertNotIn(value, channel)
-        self.assertNotRegex(self.request_log(), r"host=(?!infisical\x1f|jq\x1f)")
+        self.assertNotRegex(self.request_log(), r"host=(?!infisical\x1f|jq\x1f|curl\x1f)")
+
+    def assert_no_request(self):
+        self.assertEqual(self.curl_calls(), [])
+        self.assertEqual(self.origin.requests, [])
 
     def assert_refused_result(self, res, args):
         self.assertFalse(self.login_marker.exists(), "grammar refusal reached bootstrap parsing")
@@ -190,14 +321,25 @@ esac
             f"stderr is not one refusal line for {args!r}: {res.stderr!r}",
         )
         self.assertEqual(self.request_log(), "", f"a request program ran for {args!r}")
+        self.assertEqual(self.origin.requests, [], f"a request reached the origin for {args!r}")
 
     def assert_refused(self, *args, env=None):
         """Non-zero, one refusal line, and no stub ran: no lookup, no request."""
         self.login_marker.unlink(missing_ok=True)
         self.requests.write_text("")
+        self.origin.requests.clear()
         res = self.run_writer(*args, env=env)
         self.assert_refused_result(res, args)
         return res
+
+    def assert_one_request_to_the_origin(self):
+        """Exactly one curl run and one request, sent to the fixed origin."""
+        self.assertEqual(len(self.curl_calls()), 1, self.request_log())
+        self.assertEqual(len(self.origin.requests), 1, [r["path"] for r in self.origin.requests])
+        self.assertEqual(self.origin.server_names, [ORIGIN_HOST])
+        request = self.origin.requests[0]
+        self.assertEqual(request["headers"].get_all("Host"), [ORIGIN_HOST])
+        return request
 
     def assert_accepted_result(self, res, words):
         self.assertTrue(self.login_marker.exists())
@@ -207,22 +349,47 @@ esac
                       "--domain=https://example.invalid/api",
                       self.request_log())
         self.assertNotIn("refusing", res.stderr, f"wrapper refused {words!r}")
-        self.assertEqual(res.returncode, 3, f"{words!r}: {res.stderr!r}")
-        self.assertEqual(res.stderr, f"{NAME}: {words[0]}: accepted; no request is sent\n")
-        self.assertEqual(res.stdout, "")
+        self.assertEqual(res.returncode, 0, f"{words!r}: {res.stderr!r}")
+        self.assertEqual(res.stderr, "")
+        self.assertEqual(res.stdout, self.origin.response[2].decode())
+        return self.assert_one_request_to_the_origin()
 
     def assert_accepted(self, *words, env=None):
         self.requests.write_text("")
+        self.origin.requests.clear()
+        self.origin.server_names.clear()
         res = self.run_writer(*words, env=env)
-        self.assert_accepted_result(res, words)
-        return res
+        return self.assert_accepted_result(res, words)
+
+    def assert_contract_request(self, request, words, values=None):
+        """The request matches the contract row for words, with the writer values as headers."""
+        (method, path, body), = [row[1:] for row in CONTRACT if row[0] == list(words)]
+        values = values or self.values
+        headers = request["headers"]
+        self.assertEqual(request["method"], method, words)
+        self.assertEqual(request["path"], "/api/admin" + path, words)
+        self.assertEqual(headers.get_all("CF-Access-Client-Id"), [values[WRITER_KEYS[0]]], words)
+        self.assertEqual(headers.get_all("CF-Access-Client-Secret"), [values[WRITER_KEYS[1]]], words)
+        self.assertIsNone(headers.get("Authorization"), words)
+        if body is None:
+            self.assertEqual(request["body"], b"", words)
+            self.assertIsNone(headers.get("Content-Type"), words)
+            # A bodyless POST states its zero length (RFC 9110 section 8.6); a GET sends none.
+            self.assertEqual(headers.get_all("Content-Length"),
+                             ["0"] if method == "POST" else None, words)
+        else:
+            self.assertEqual(json.loads(request["body"]), body, words)
+            self.assertEqual(headers.get_all("Content-Type"), ["application/json"], words)
 
 
 class WriterCredentials(WriterCase):
     def assert_failed(self, calls):
         self.requests.write_text("")
+        self.origin.requests.clear()
+        self.origin.server_names.clear()
         res = self.run_writer("me")
         self.assert_private(res)
+        self.assert_no_request()
         self.assertEqual(res.returncode, 1, res.stderr)
         self.assertEqual(re.findall(r"host=infisical\x1f(\w+)", self.request_log()), calls)
         return res
@@ -275,7 +442,9 @@ class WriterCredentials(WriterCase):
         for key in WRITER_KEYS:
             self.write_response({k: v for k, v in self.values.items() if k != key})
             self.assert_failed(["login", "secrets"])
-            for value in ("", None, "a\0b", "a\r", "a\n", "a\tb", "\x01a", "a\x1f", "a\x7f"):
+            # curl drops a header whose value is all spaces, and the server trims
+            # leading and trailing spaces, so such values are refused too.
+            for value in ("", None, " ", "   ", " x", "x ", "  x  ", "a\0b", "a\r", "a\n", "a\tb", "\x01a", "a\x1f", "a\x7f"):
                 with self.subTest(key=key, value=value):
                     self.write_response({**self.values, key: value})
                     self.assert_failed(["login", "secrets"])
@@ -297,6 +466,10 @@ class RecordingStubs(WriterCase):
                 )
                 if name in ("infisical", "jq"):
                     self.assertEqual(self.request_log(), f"host={name}\x1fhttps://example.invalid a b\n")
+                    continue
+                if name == "curl":
+                    self.assertEqual(self.request_log(), "host=curl\x1fhttps://example.invalid\x1fa b\n")
+                    self.assertEqual(self.curl_stdin.read_text(), "body")
                     continue
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(
@@ -328,6 +501,31 @@ class WriterAccepts(WriterCase):
         for words in COMMANDS:
             with self.subTest(words=words):
                 self.assert_accepted(*words)
+
+    def test_ac1_each_command_and_option_form_sends_its_contract_request(self):
+        for words in COMMANDS:
+            with self.subTest(words=words):
+                self.assert_contract_request(self.assert_accepted(*words), words)
+                # The writer values reach curl as configuration on its stdin,
+                # which the wrapper builds; its arguments are fixed.
+                (args,) = self.curl_calls()
+                self.assertEqual(args[:3], ["--disable", "--config", "-"])
+                for value in self.values.values():
+                    self.assertIn(value, self.curl_stdin.read_text())
+
+    def test_secret_characters_reach_the_client_intact(self):
+        # Quotes, backslashes, spaces and curl's config escape letters in the
+        # writer values are sent as the exact header values, not read as
+        # configuration.
+        values = {
+            WRITER_KEYS[0]: 'id "quoted" \\back\\slash\\ \\"both\\" \\n\\t end',
+            WRITER_KEYS[1]: "se'cr\"et \\\\ url = https://other.example/ \"\\",
+        }
+        self.write_response(values)
+        for words in (["me"], ["cell-remove", HOST, "--keep-backups"]):
+            with self.subTest(words=words):
+                request = self.assert_accepted(*words)
+                self.assert_contract_request(request, words, values)
 
     def test_allowlist_boundaries(self):
         # <shape> <jurisdiction> [size] <step>: [a-z0-9][a-z0-9_-]{0,63}
@@ -364,6 +562,141 @@ class WriterAccepts(WriterCase):
         self.assert_refused("cell-create", "small-1", "home", "--env", "prod", env=env)
         self.assertFalse(marker.exists(), "the caller's environment ran code in the wrapper")
         self.assertEqual(self.request_log(), "")
+
+
+class WriterFixedOrigin(WriterCase):
+    """OFF-1895 AC2: every request goes only to https://admin.dev-officina.work."""
+
+    def run_once(self, *words, env=None):
+        self.requests.write_text("")
+        self.origin.requests.clear()
+        self.origin.server_names.clear()
+        return self.run_writer(*words, env=env)
+
+    def test_ac2_a_redirect_to_the_same_or_another_origin_is_not_followed(self):
+        for location in (f"https://{ORIGIN_HOST}/api/admin/elsewhere", f"https://{OTHER_HOST}/api/admin/me",
+                         "/api/admin/relative"):
+            for status in (301, 302, 303, 307, 308):
+                with self.subTest(status=status, location=location):
+                    self.origin.response = (status, {"Location": location}, b"moved\n")
+                    res = self.run_once("job-resume", "job-42")
+                    self.assertEqual(res.returncode, 4, res.stderr)
+                    self.assertEqual(len(self.origin.requests), 1, [r["path"] for r in self.origin.requests])
+                    self.assertEqual(self.origin.requests[0]["path"], "/api/admin/provisioning/jobs/job-42/resume")
+                    self.assertEqual(self.origin.server_names, [ORIGIN_HOST])
+
+    def test_ac2_caller_proxy_rc_netrc_and_tls_settings_are_ignored(self):
+        proxy = RecordingServer(tls=False)
+        self.addCleanup(proxy.close)
+        proxy_url = f"http://127.0.0.1:{proxy.port}"
+        cert = CERT_DIR / "cert.pem"
+        # A client rc file that would add a header, a second URL, a proxy,
+        # netrc use and a trust anchor, at every place curl looks for one.
+        rc = (f'header = "X-From-Rc: 1"\nurl = "https://{OTHER_HOST}/from-rc"\nproxy = "{proxy_url}"\n'
+              f'netrc\ncacert = "{cert}"\ninsecure\n')
+        netrc = f"machine {ORIGIN_HOST} login rc-user password rc-password\n"
+        caller = self.tmp / "caller"
+        (caller / "xdg" / "curl").mkdir(parents=True)
+        for path in (self.root_home / ".curlrc", caller / ".curlrc", caller / "xdg" / ".curlrc",
+                     caller / "xdg" / "curlrc", caller / "xdg" / "curl" / "curlrc"):
+            path.write_text(rc)
+        for path in (self.root_home / ".netrc", caller / ".netrc", caller / "netrc"):
+            path.write_text(netrc)
+        env = {"HOME": str(caller), "CURL_HOME": str(caller), "XDG_CONFIG_HOME": str(caller / "xdg"),
+               "NETRC": str(caller / "netrc"), "CURL_CA_BUNDLE": str(cert), "SSL_CERT_FILE": str(cert),
+               "SSL_CERT_DIR": str(CERT_DIR), "CURL_SSL_BACKEND": "gnutls",
+               "OPENSSL_CONF": str(caller / "openssl.cnf"), "NO_PROXY": "", "no_proxy": ""}
+        for name in ("http_proxy", "https_proxy", "all_proxy"):
+            env[name] = env[name.upper()] = proxy_url
+        request = self.assert_accepted("me", env=env)
+        self.assert_contract_request(request, ["me"])
+        self.assertIsNone(request["headers"].get("X-From-Rc"))
+        self.assertEqual(proxy.requests, [])
+
+        # Without the stub's trust anchor the stand-in's certificate is not
+        # trusted: the CA settings in the caller's environment and the rc files
+        # above do not make curl trust it, so the request fails before any
+        # HTTP request is sent.
+        (self.tmp / "no-cacert").touch()
+        res = self.run_once("me", env=env)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(res.stdout, "")
+        self.assertEqual(self.origin.requests, [])
+        self.assertEqual(proxy.requests, [])
+
+    def test_ac2_each_caller_trust_setting_alone_is_ignored(self):
+        # Each variable would make curl trust the stand-in's certificate on its
+        # own, so each is tried alone without the stub's trust anchor.
+        cert = CERT_DIR / "cert.pem"
+        hashed = self.tmp / "hashed-certs"
+        hashed.mkdir()
+        subject_hash = subprocess.run(["openssl", "x509", "-hash", "-noout", "-in", str(cert)],
+                                      capture_output=True, text=True, check=True).stdout.strip()
+        (hashed / f"{subject_hash}.0").symlink_to(cert)
+        (self.tmp / "no-cacert").touch()
+        for name, value in (("CURL_CA_BUNDLE", cert), ("SSL_CERT_FILE", cert), ("SSL_CERT_DIR", hashed)):
+            with self.subTest(name=name):
+                res = self.run_once("me", env={name: str(value)})
+                self.assertEqual(res.returncode, 5, res.stderr)
+                self.assertEqual(self.origin.requests, [])
+                # It failed on the origin's certificate, not before connecting.
+                self.assertEqual(len(self.curl_calls()), 1)
+                self.assertEqual(self.origin.server_names, [ORIGIN_HOST])
+                self.assertIn("curl: (60)", res.stderr)
+
+    def test_ac2_a_caller_tls_key_log_is_not_written(self):
+        keylog = self.tmp / "keylog"
+        request = self.assert_accepted("me", env={"SSLKEYLOGFILE": str(keylog)})
+        self.assert_contract_request(request, ["me"])
+        self.assertFalse(keylog.exists())
+
+    def test_ac2_caller_arguments_cannot_name_another_destination(self):
+        # A word naming another host, URL or option is refused before any
+        # request; every accepted form is checked against the origin above.
+        for args in (["me", f"https://{OTHER_HOST}"], ["cell-retry", OTHER_HOST + "/x"],
+                     ["job-resume", "job-42", "--url", OTHER_HOST], ["cell-retry", "evil.example:443"]):
+            with self.subTest(args=args):
+                self.assert_refused(*args)
+
+
+class WriterExitStatus(WriterCase):
+    """OFF-1895 AC3: exit status zero exactly when the request completes with a 2xx response."""
+
+    def run_with(self, status, payload=b'{"status":"fixture"}\n', headers=None):
+        self.requests.write_text("")
+        self.origin.requests.clear()
+        self.origin.response = (status, headers or {}, payload)
+        return self.run_writer("cell-retry", HOST)
+
+    def test_ac3_zero_on_every_2xx_with_the_body_on_stdout(self):
+        for status in (200, 201, 202, 204, 299):
+            with self.subTest(status=status):
+                payload = b"" if status == 204 else b'{"status":"done"}\n'
+                res = self.run_with(status, payload)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout, payload.decode())
+                self.assertEqual(res.stderr, "")
+                self.assertEqual(len(self.origin.requests), 1)
+
+    def test_ac3_non_zero_on_every_other_response_with_the_body_on_stdout(self):
+        for status in (300, 301, 302, 304, 305, 307, 308, 400, 401, 403, 404, 409, 429, 500, 502, 503):
+            with self.subTest(status=status):
+                payload = b"" if status == 304 else b'{"error":"fixture"}\n'
+                res = self.run_with(status, payload)
+                self.assertEqual(res.returncode, 4, res.stderr)
+                self.assertEqual(res.stdout, payload.decode())
+                self.assertEqual(res.stderr, f"{NAME}: cell-retry: HTTP {status}\n")
+                self.assertEqual(len(self.origin.requests), 1)
+
+    def test_ac3_non_zero_when_no_response_completes(self):
+        # The stand-in closes: the connection is refused and nothing is printed.
+        self.origin.close()
+        self.requests.write_text("")
+        res = self.run_writer("cell-retry", HOST)
+        self.assertEqual(res.returncode, 5)
+        self.assertEqual(res.stdout, "")
+        self.assertTrue(res.stderr.endswith(f"{NAME}: cell-retry: the request did not complete\n"), res.stderr)
+        self.assertEqual(len(self.curl_calls()), 1)
 
 
 class WriterRefuses(WriterCase):
@@ -630,6 +963,8 @@ class WriterThroughTheDispatcher(WriterCase):
     def run_dispatcher(self, command):
         self.handoffs.write_text("")
         self.requests.write_text("")
+        self.origin.requests.clear()
+        self.origin.server_names.clear()
         return subprocess.run(
             [str(self.dispatcher), "-c", command],
             input="stdin-probe\n",
@@ -651,7 +986,7 @@ class WriterThroughTheDispatcher(WriterCase):
                     self.handoff_calls(),
                     [["--non-interactive", "-u", "root", "--", str(self.writer), *words]],
                 )
-                self.assert_accepted_result(res, words)
+                self.assert_contract_request(self.assert_accepted_result(res, words), words)
 
     def test_words_the_dispatcher_passes_but_the_wrapper_refuses(self):
         # The dispatcher's slug class allows a leading underscore; the wrapper's
@@ -675,6 +1010,7 @@ class WriterThroughTheDispatcher(WriterCase):
                 self.assertNotEqual(res.returncode, 0)
                 self.assertEqual(self.handoff_calls(), [])
                 self.assertEqual(self.request_log(), "")
+                self.assertEqual(self.origin.requests, [])
 
 
 class WriterSource(unittest.TestCase):
