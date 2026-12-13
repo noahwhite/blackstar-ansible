@@ -30,6 +30,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 
 import yaml
@@ -235,6 +236,7 @@ class WriterCase(unittest.TestCase):
         self.bootstrap.chmod(0o600)
         text = replace_constant(WRITER.read_text(), "QA_LIB", str(self.lib))
         text = replace_constant(text, "QA_CURL", str(self.bin / "curl"))
+        text = replace_constant(text, "QA_PYTHON", str(self.bin / "python3"))
         self.writer.write_text(text.replace("/etc/officina-qa/writer-infisical.env", str(self.bootstrap)))
         self.writer.chmod(0o755)
         # The stand-in admin origin, and the client stub in front of the real
@@ -246,7 +248,7 @@ class WriterCase(unittest.TestCase):
         self.curl_stdin = self.tmp / "curl.stdin"
         self._stub("curl", f"""#!/bin/bash
 {{ printf 'host=curl'; printf '\\x1f%s' "$@"; printf '\\n'; }} >> {self.requests}
-cat > {self.curl_stdin}
+/usr/bin/cat > {self.curl_stdin}
 trust=(--cacert {CERT_DIR / "cert.pem"})
 [ ! -e {self.tmp}/no-cacert ] || trust=()
 exec {CURL} "$@" --connect-to {ORIGIN_HOST}:443:127.0.0.1:{self.origin.port} \\
@@ -259,6 +261,9 @@ exec {CURL} "$@" --connect-to {ORIGIN_HOST}:443:127.0.0.1:{self.origin.port} \\
         self._stub("jq", "#!/bin/bash\n"
                    f"printf 'host=jq\\x1f%s\\n' \"$*\" >> {self.requests}\n"
                    'exec /usr/bin/jq "$@"\n')
+        self._stub("python3", "#!/bin/bash\n"
+                   f"printf 'host=python3\\x1f%s\\n' \"$*\" >> {self.requests}\n"
+                   'exec /usr/bin/python3 "$@"\n')
         self._stub("infisical", f"""#!/bin/bash
 printf 'host=infisical\\x1f%s\\n' "$*" >> {self.requests}
 echo 'fixture-id fixture-secret fixture-token writer-id writer-secret' >&2
@@ -310,7 +315,7 @@ esac
         for value in PROTECTED:
             for channel in (res.stdout, res.stderr, self.request_log(), *res.args):
                 self.assertNotIn(value, channel)
-        self.assertNotRegex(self.request_log(), r"host=(?!infisical\x1f|jq\x1f|curl\x1f)")
+        self.assertNotRegex(self.request_log(), r"host=(?!infisical\x1f|jq\x1f|python3\x1f|curl\x1f)")
 
     def assert_no_request(self):
         self.assertEqual(self.curl_calls(), [])
@@ -716,6 +721,13 @@ class WriterKeepsCredentialsPrivate(WriterCase):
 
     def setUp(self):
         super().setUp()
+        # The wrapper's fixed PATH holds only the stub directory, so a program
+        # looked up by name either runs through a recording stub or is not found.
+        self.lib.write_text(replace_once(self.lib.read_text(), f"PATH={self.bin}:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin ",
+                                         f"PATH={self.bin} "))
+        self._stub("stat", "#!/bin/bash\n"
+                   f"{{ printf 'host=stat'; printf '\\x1f%s' \"$@\"; printf '\\n'; }} >> {self.requests}\n"
+                   'exec /usr/bin/stat "$@"\n')
         self.bootstrap.write_text(BOOTSTRAP.replace("'fixture-id'", f"'{self.BOOT_ID}'")
                                   .replace('"fixture-secret"', f"'{self.BOOT_SECRET}'"))
         self.values = dict(self.WRITER)
@@ -732,7 +744,7 @@ case "$1" in
     printf '%s\\n' '{self.TOKEN}' ;;
   secrets)
     [[ $INFISICAL_TOKEN == '{self.TOKEN}' ]] || exit 91
-    cat {self.response} ;;
+    /usr/bin/cat {self.response} ;;
   *) exit 92 ;;
 esac
 [[ ! -e {self.tmp}/fail-$1 ]]
@@ -774,6 +786,32 @@ esac
     @staticmethod
     def escaped(value):
         return json.dumps(value)[1:-1]
+
+    def test_ac1_a_program_without_a_recording_stub_cannot_run(self):
+        # Positive control: a child looked up by name and given a writer value
+        # as an argument is not found, so it cannot run unrecorded.
+        text = self.writer.read_text()
+        self.writer.write_text(replace_once(text, "\nqa_login keep\n",
+                                            '\nqa_login keep\ngrep -q -- "$QA_BOOTSTRAP_SECRET" /dev/null\n'))
+        res = self.run_with(200, b"{}")
+        self.assertIn("grep: command not found", res.stderr)
+
+    def test_ac1_every_program_named_by_path_is_a_stubbed_constant(self):
+        # A child named by absolute path bypasses PATH; each one must be a
+        # constant the harness replaces with a recording stub, or the startup
+        # re-exec, which passes only the wrapper's own arguments.
+        allowed = {"QA_CURL=/usr/bin/curl", "QA_PYTHON=/usr/bin/python3", "QA_INFISICAL=/usr/bin/infisical",
+                   "QA_SETPRIV=/usr/bin/setpriv", "QA_JQ=/usr/bin/jq",
+                   'exec /usr/bin/env -i /bin/bash -p -- "$0" "$@"'}
+        for path in (WRITER, LIB):
+            for line in path.read_text().splitlines():
+                code = line.strip()
+                if code.startswith("#") or not re.search(r"(^|[\s=(])/(usr/)?s?bin/", code):
+                    continue
+                if code.startswith(("export ", "--inh-caps=")):
+                    continue  # the fixed PATH, SHELL and the setpriv launch of the QA user's shell
+                with self.subTest(file=path.name, line=code):
+                    self.assertIn(code, allowed)
 
     def test_ac1_no_protected_value_on_a_grammar_refusal(self):
         self.assert_no_leak(self.assert_refused("cell-retry", HOST, "extra"))
@@ -825,7 +863,7 @@ esac
         """A client that fails with exit 7 and writes a full trailer, mark included, holding message."""
         self._stub("curl", f"""#!/bin/bash
 {{ printf 'host=curl'; printf '\\x1f%s' "$@"; printf '\\n'; }} >> {self.requests}
-cat > /dev/null
+/usr/bin/cat > /dev/null
 for a; do [ "$p" = --write-out ] && w=$a; p=$a; done
 w=${{w#'\\n'}}
 printf '%s\\n%s %s %s\\n000' 'partial' "${{w%% *}}" 7 '{message}'
@@ -858,7 +896,7 @@ exit 7
         # killed status (128 + 9); no trailer follows.
         self._stub("curl", f"""#!/bin/bash
 {{ printf 'host=curl'; printf '\\x1f%s' "$@"; printf '\\n'; }} >> {self.requests}
-cat > /dev/null
+/usr/bin/cat > /dev/null
 printf '%s\\n%s\\n%s' 'partial' '137 body-fragment' '200'
 kill -KILL $$
 """)
@@ -900,12 +938,41 @@ kill -KILL $$
         self.assert_withheld(self.run_with(200, payload.encode()), 200)
 
     def test_ac3_withholds_the_body_when_the_check_cannot_run(self):
-        # jq still builds the request and reads the credentials; only the body check fails.
-        stub = self.bin / "jq"
-        stub.write_text(stub.read_text().replace("exec ", '[[ $* != *--stream* ]] || exit 3\nexec ', 1))
+        # The body decoder fails; the request itself still completes.
+        stub = self.bin / "python3"
+        stub.write_text(stub.read_text().replace("exec ", "exit 3\nexec ", 1))
         for status in (200, 500):
             with self.subTest(status=status):
                 self.assert_withheld(self.run_with(status, b'{"status":"clean"}'), status)
+        # Nesting too deep for the decoder to parse.
+        stub.write_text(stub.read_text().replace("exit 3\n", "", 1))
+        deep = b"[" * 100000 + b"1" + b"]" * 100000
+        self.assert_withheld(self.run_with(200, deep), 200)
+
+    def test_ac3_withholds_an_escaped_value_beside_a_lone_surrogate_escape(self):
+        # Grammar-valid JSON: the lone surrogate escape must not end the check.
+        value = self.escaped(self.values[WRITER_KEYS[1]])
+        for payload in ('["%s","\\ud800"]' % value, '["\\ud800","%s"]' % value):
+            with self.subTest(payload=payload):
+                self.assert_withheld(self.run_with(200, payload.encode()), 200)
+
+    def test_ac3_a_body_outside_the_strict_json_grammar_gets_the_text_check_only(self):
+        # Leading zeros, NaN and Infinity are not JSON, so an escaped value is not decoded.
+        value = self.escaped(self.values[WRITER_KEYS[1]])
+        for extra in ("01", "NaN", "Infinity", "-Infinity"):
+            payload = '["%s",%s]' % (value, extra)
+            with self.subTest(extra=extra):
+                self.assert_printed(self.run_with(200, payload.encode()), payload)
+        # A JSON document followed by text that is not JSON: the whole text is not JSON.
+        payload = '["%s"] trailing words' % value
+        self.assert_printed(self.run_with(200, payload.encode()), payload)
+
+    def test_ac3_each_object_key_is_checked_once(self):
+        # A long key over many leaves; checking the key again per leaf grows quadratically.
+        payload = json.dumps({"k" * 40000: list(range(4000))})
+        start = time.monotonic()
+        self.assert_printed(self.run_with(200, payload.encode()), payload)
+        self.assertLess(time.monotonic() - start, 15)
 
 
 class WriterRefuses(WriterCase):
