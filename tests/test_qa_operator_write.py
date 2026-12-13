@@ -437,8 +437,9 @@ class WriterCredentials(WriterCase):
         for key in WRITER_KEYS:
             self.write_response({k: v for k, v in self.values.items() if k != key})
             self.assert_failed(["login", "secrets"])
-            # An all-space value would make curl drop the header, so it is refused too.
-            for value in ("", None, " ", "   ", "a\0b", "a\r", "a\n", "a\tb", "\x01a", "a\x1f", "a\x7f"):
+            # curl drops a header whose value is all spaces, and the server trims
+            # leading and trailing spaces, so such values are refused too.
+            for value in ("", None, " ", "   ", " x", "x ", "  x  ", "a\0b", "a\r", "a\n", "a\tb", "\x01a", "a\x1f", "a\x7f"):
                 with self.subTest(key=key, value=value):
                     self.write_response({**self.values, key: value})
                     self.assert_failed(["login", "secrets"])
@@ -633,6 +634,16 @@ class WriterFixedOrigin(WriterCase):
                 res = self.run_once("me", env={name: str(value)})
                 self.assertEqual(res.returncode, 5, res.stderr)
                 self.assertEqual(self.origin.requests, [])
+                # It failed on the origin's certificate, not before connecting.
+                self.assertEqual(len(self.curl_calls()), 1)
+                self.assertEqual(self.origin.server_names, [ORIGIN_HOST])
+                self.assertIn("curl: (60)", res.stderr)
+
+    def test_ac2_a_caller_tls_key_log_is_not_written(self):
+        keylog = self.tmp / "keylog"
+        request = self.assert_accepted("me", env={"SSLKEYLOGFILE": str(keylog)})
+        self.assert_contract_request(request, ["me"])
+        self.assertFalse(keylog.exists())
 
     def test_ac2_caller_arguments_cannot_name_another_destination(self):
         # A word naming another host, URL or option is refused before any

@@ -182,7 +182,9 @@ qa_login
 # Read both keys in one folder lookup. Validate the decoded strings inside
 # jq before Bash can discard NULs or strip trailing newlines, and build the
 # curl configuration there: each value goes in double quotes with only '\'
-# and '"' escaped, which curl reads back as the exact value. Discard
+# and '"' escaped, which curl reads back as the exact value. A value with a
+# leading or trailing space (or only spaces) is refused: the server would trim
+# it, and curl drops a header whose value is all spaces. Discard
 # diagnostics, and fail even if the CLI fails after writing valid JSON.
 set -o pipefail
 config=$(INFISICAL_TOKEN="$QA_TOKEN" "$QA_INFISICAL" secrets --projectId="$QA_PROJECT" \
@@ -191,7 +193,7 @@ config=$(INFISICAL_TOKEN="$QA_TOKEN" "$QA_INFISICAL" secrets --projectId="$QA_PR
     def value($key):
       map(select(.secretKey == $key) | .secretValue)
       | if length == 1 and (.[0] | type == "string" and length > 0
-          and (explode | all(. >= 32 and . != 127)) and test("[^ ]"))
+          and (explode | all(. >= 32 and . != 127)) and (test("^ | $") | not))
         then .[0] else error("invalid \($key)") end;
     def quoted: "\"" + (gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\"";
     if length == 1 and (.[0] | type == "array") then .[0] else error("not one array") end
