@@ -30,9 +30,10 @@ DISPATCHER = FILES / "qa-operator-dispatcher"
 SUDOERS = FILES / "sudoers-officina-qa-operator"
 WRAPPER_PATH = "/usr/local/sbin/qa-operator-write"
 
-# The nine allowlisted commands and one valid word per argument position.
+# The ten allowlisted commands and one valid word per argument position.
 COMMANDS = {
     "me": [],
+    "ping": ["acct-42"],
     "cell-create": ["small-1", "home", "large"],
     "cell-retry": ["qa-cell-01.dev.example"],
     "cell-delete-failed": ["qa-cell-01.dev.example", "--remove-backups"],
@@ -206,12 +207,15 @@ class DispatcherGrammarAccepts(DispatcherCase):
         self.assert_handoff(["cell-create", "a" * 64, "b_c-9", "Z" .lower() + "1"])
         # host: lowercase DNS name
         self.assert_handoff(["cell-retry", "a.b.c-d.example-1.internal"])
-        # jobId/tenantId: [A-Za-z0-9-]{1,64}
+        # jobId/tenantId/accountId: [A-Za-z0-9-]{1,64}
         self.assert_handoff(["job-resume", "Job-42_X".replace("_", "-")])
         self.assert_handoff(["tenant-deprovision", "T-9z" + "a" * 60])
+        self.assert_handoff(["ping", "3f2b8c1e-5d4a-4c7b-9e1f-0a2b3c4d5e6f"])
+        self.assert_handoff(["ping", "A" + "9" * 63])
         # single-character arguments
         self.assert_handoff(["cell-retry", "a"])
         self.assert_handoff(["job-resume", "J"])
+        self.assert_handoff(["ping", "a"])
 
     def test_handoff_scrubs_the_caller_environment(self):
         # The handoff re-execs under env -i: caller-controlled variables (here
@@ -254,6 +258,8 @@ class DispatcherGrammarRefuses(DispatcherCase):
 
     def test_wrong_arity(self):
         for command in (
+            "ping",
+            "ping acct-42 extra",
             "cell-create small-1",
             "cell-create small-1 home extra1 extra2",
             "cell-retry",
@@ -278,6 +284,8 @@ class DispatcherGrammarRefuses(DispatcherCase):
             "cell-create small-1 home --force",
             "cell-create small-1 home --env dev --env dev",
             "cell-retry a --env dev",
+            "ping acct-42 --env dev",
+            "ping acct-42 --keep-backups",
             "job-resume j --env dev",
             "tenant-deprovision t --env",
             "tenant-deprovision t --remove-backups",
@@ -296,6 +304,7 @@ class DispatcherGrammarRefuses(DispatcherCase):
             # a dash-prefixed word in a positional slot is an unknown flag
             "cell-create -shape home",
             "cell-retry -host",
+            "ping -acct",
             "job-resume -job",
             # --env value outside dev/devstage
             "cell-create small-1 home --env prod",
@@ -315,6 +324,7 @@ class DispatcherGrammarRefuses(DispatcherCase):
             "/usr/bin/id", "../etc/passwd", "a/b", "me/../x", "..", "a..b", "me#comment",
             "cell-retry qa-cell-01.dev.example;id", "cell-retry qa-cell-01.dev.example|x",
             "job-resume $(whoami)", "tenant-deprovision t`id`",
+            "ping acct;id", "ping $(whoami)", "ping a/b", "ping ..",
         ):
             with self.subTest(command=command):
                 self.assert_refused("-c", command)
@@ -389,7 +399,10 @@ class DispatcherGrammarRefuses(DispatcherCase):
             "cell-retry " + "a" * 254,
             "cell-delete-failed QA-CELL-01.dev.example --keep-backups",
             "cell-remove QA-CELL-01.dev.example --keep-backups",
-            # jobId/tenantId allow [A-Za-z0-9-]: underscore and dot refused
+            # jobId/tenantId/accountId allow [A-Za-z0-9-]: underscore and dot refused
+            "ping acct_42",
+            "ping acct.42",
+            "ping " + "a" * 65,
             "job-resume job_42",
             "job-resume job.42",
             "job-resume " + "j" * 65,

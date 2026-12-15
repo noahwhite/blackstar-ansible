@@ -65,6 +65,11 @@ case ${words[0]} in
   me)
     [ "$n" -eq 1 ] || refuse 'refusing: me takes no arguments'
     ;;
+  ping)
+    # ping <accountId>
+    [ "$n" -eq 2 ] || refuse 'refusing: ping takes <accountId>'
+    pos_ok "${words[1]}" id || refuse 'refusing: invalid accountId'
+    ;;
   cell-create)
     # cell-create <shape> <jurisdiction> [size] [--env dev|devstage]
     [ "$n" -ge 3 ] || refuse 'refusing: cell-create takes <shape> <jurisdiction> [size] [--env dev|devstage]'
