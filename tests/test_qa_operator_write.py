@@ -54,6 +54,7 @@ HOST = "qa-cell-01.dev.example"
 # JSON body (None: no body) its row of the OFF-1895 contract table lists.
 CONTRACT = [
     (["me"], "GET", "/me", None),
+    (["ping", "acct-42"], "POST", "/provisioning/ping", {"accountId": "acct-42"}),
     (["cell-create", "small-1", "home"], "POST", "/provisioning/cell-create",
      {"env": "dev", "jurisdiction": "home", "shape": "small-1"}),
     (["cell-create", "small-1", "home", "large"], "POST", "/provisioning/cell-create",
@@ -551,9 +552,12 @@ class WriterAccepts(WriterCase):
         self.assert_accepted("cell-retry", "a")
         self.assert_accepted("cell-retry", "a.b.c-d.example-1.internal")
         self.assert_accepted("cell-retry", "a" * 253)
-        # <jobId> <tenantId>: [A-Za-z0-9][A-Za-z0-9-]{0,63}
+        # <jobId> <tenantId> <accountId>: [A-Za-z0-9][A-Za-z0-9-]{0,63}
         self.assert_accepted("job-resume", "J" + "-" * 63)
         self.assert_accepted("tenant-deprovision", "T-9z" + "a" * 60)
+        self.assert_accepted("ping", "a")
+        self.assert_accepted("ping", "3f2b8c1e-5d4a-4c7b-9e1f-0a2b3c4d5e6f")
+        self.assert_accepted("ping", "A" + "-" * 63)
 
     def test_flags_in_either_order_after_the_positionals(self):
         self.assert_accepted("cell-create", "small-1", "home", "large", "--env", "dev")
@@ -713,6 +717,54 @@ class WriterExitStatus(WriterCase):
         self.assertEqual(res.stdout, "")
         self.assertTrue(res.stderr.endswith(f"{NAME}: cell-retry: the request did not complete\n"), res.stderr)
         self.assertEqual(len(self.curl_calls()), 1)
+
+
+class WriterPing(WriterCase):
+    """OFF-2013: ping answers verbatim pong with exit 0 on 200 and exits 4 on API refusals."""
+
+    FIXTURE_ACCOUNT = "3f2b8c1e-5d4a-4c7b-9e1f-0a2b3c4d5e6f"
+
+    def test_ping_prints_pong_and_exits_0_for_registered_fixture(self):
+        self.origin.response = (200, {"Content-Type": "text/plain"}, b"pong")
+        self.requests.write_text("")
+        self.origin.requests.clear()
+        self.origin.server_names.clear()
+        res = self.run_writer("ping", self.FIXTURE_ACCOUNT)
+        self.assert_private(res)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, "pong")
+        self.assertEqual(res.stderr, "")
+        request = self.assert_one_request_to_the_origin()
+        self.assertEqual(request["method"], "POST")
+        self.assertEqual(request["path"], "/api/admin/provisioning/ping")
+        self.assertEqual(json.loads(request["body"]), {"accountId": self.FIXTURE_ACCOUNT})
+        self.assertEqual(request["headers"].get_all("Content-Type"), ["application/json"])
+
+    def test_ping_exits_4_when_operator_api_refuses_or_fails_audit(self):
+        cases = (
+            (self.FIXTURE_ACCOUNT, 403, b'{"code":"not_qa_fixture","message":"unregistered"}'),
+            (self.FIXTURE_ACCOUNT, 403, b'{"code":"dev_tier_only","message":"not dev"}'),
+            (self.FIXTURE_ACCOUNT, 403, b'{"code":"forbidden","message":"denied"}'),
+            (self.FIXTURE_ACCOUNT, 500, b'{"code":"audit_failed","message":"audit failed"}'),
+            # API grammar is 1-36 chars; wrapper grammar accepts up to 64, so 37-64 gets API 400 -> exit 4.
+            ("a" * 37, 400, b'{"code":"invalid_request","message":"accountId too long"}'),
+            ("a" * 64, 400, b'{"code":"invalid_request","message":"accountId too long"}'),
+        )
+        for account_id, status, payload in cases:
+            with self.subTest(account_id_len=len(account_id), status=status):
+                self.requests.write_text("")
+                self.origin.requests.clear()
+                self.origin.server_names.clear()
+                self.origin.response = (status, {"Content-Type": "application/json"}, payload)
+                res = self.run_writer("ping", account_id)
+                self.assert_private(res)
+                self.assertEqual(res.returncode, 4, res.stderr)
+                self.assertEqual(res.stdout, payload.decode())
+                self.assertEqual(res.stderr, f"{NAME}: ping: HTTP {status}\n")
+                request = self.assert_one_request_to_the_origin()
+                self.assertEqual(request["method"], "POST")
+                self.assertEqual(request["path"], "/api/admin/provisioning/ping")
+                self.assertEqual(json.loads(request["body"]), {"accountId": account_id})
 
 
 class WriterKeepsCredentialsPrivate(WriterCase):
@@ -1009,6 +1061,7 @@ class WriterRefuses(WriterCase):
         for args in (
             [""],
             ["me", ""],
+            ["ping", ""],
             ["cell-retry", ""],
             ["cell-create", "small-1", ""],
             ["cell-create", "small-1", "home", ""],
@@ -1030,6 +1083,8 @@ class WriterRefuses(WriterCase):
     def test_wrong_arity(self):
         for args in (
             ["me", "extra"],
+            ["ping"],
+            ["ping", "acct-42", "extra"],
             ["cell-create"],
             ["cell-create", "small-1"],
             ["cell-create", "small-1", "home", "large", "extra"],
@@ -1065,6 +1120,7 @@ class WriterRefuses(WriterCase):
             ["cell-retry", "-"],
             ["cell-remove", "-h", "--keep-backups"],
             ["job-resume", "-j"],
+            ["ping", "-acct"],
             ["qa-cancel-run", "j", "-deploy"],
             ["tenant-deprovision", "-t"],
             ["deprovision-retry", "--t"],
@@ -1101,6 +1157,7 @@ class WriterRefuses(WriterCase):
     def test_env_on_a_command_that_does_not_take_it(self):
         for args in (
             ["me", "--env", "dev"],
+            ["ping", "acct-42", "--env", "dev"],
             ["cell-retry", "h", "--env", "dev"],
             ["cell-delete-failed", "h", "--keep-backups", "--env", "dev"],
             ["cell-remove", "h", "--env", "dev", "--keep-backups"],
@@ -1113,6 +1170,7 @@ class WriterRefuses(WriterCase):
     def test_backup_flags_on_a_command_that_does_not_take_them(self):
         for args in (
             ["me", "--keep-backups"],
+            ["ping", "acct-42", "--keep-backups"],
             ["cell-retry", "h", "--remove-backups"],
             ["cell-create", "small-1", "home", "--keep-backups"],
             ["tenant-deprovision", "t", "--remove-backups"],
@@ -1170,6 +1228,7 @@ class WriterRefuses(WriterCase):
             lambda c: ["cell-retry", "qa-cell" + c + "01.dev.example"],
             lambda c: ["cell-retry", "qa-cell-01.dev.example" + c],
             lambda c: ["job-resume", "job" + c + "42"],
+            lambda c: ["ping", "acct" + c + "42"],
             lambda c: ["qa-cancel-run", "job-42", "dep" + c + "loy"],
             lambda c: ["tenant-deprovision", "t" + c + "77"],
             lambda c: ["deprovision-retry", "t-77", "--env", "dev" + c],
@@ -1188,10 +1247,12 @@ class WriterRefuses(WriterCase):
             ["cell-retry", "a.."],
             ["cell-create", "small..1", "home"],
             ["job-resume", ".."],
+            ["ping", ".."],
             ["/usr/bin/id"],
             ["../etc/passwd"],
             ["cell-retry", "../etc/passwd"],
             ["job-resume", "a/b"],
+            ["ping", "a/b"],
         ):
             with self.subTest(args=args):
                 self.assert_refused(*args)
@@ -1222,7 +1283,10 @@ class WriterRefuses(WriterCase):
             ["cell-retry", "a" * 254],
             ["cell-delete-failed", "QA-CELL-01.dev.example", "--keep-backups"],
             ["cell-remove", "qa_cell.dev.example", "--remove-backups"],
-            # <jobId> <tenantId>: [A-Za-z0-9][A-Za-z0-9-]{0,63}
+            # <jobId> <tenantId> <accountId>: [A-Za-z0-9][A-Za-z0-9-]{0,63}
+            ["ping", "acct_42"],
+            ["ping", "acct.42"],
+            ["ping", "a" * 65],
             ["job-resume", "job_42"],
             ["job-resume", "job.42"],
             ["job-resume", "j" * 65],
@@ -1304,13 +1368,44 @@ class WriterThroughTheDispatcher(WriterCase):
 
     def test_dispatcher_refusals_never_reach_the_wrapper(self):
         for command in ("me;id", "cell-create small-1 home --env prod", "cell-remove h",
-                        "cell-create small-1 home --env=dev", ""):
+                        "cell-create small-1 home --env=dev", "",
+                        "ping", "ping acct-42 extra", "ping acct_42", "ping -acct"):
             with self.subTest(command=command):
                 res = self.run_dispatcher(command)
                 self.assertNotEqual(res.returncode, 0)
                 self.assertEqual(self.handoff_calls(), [])
                 self.assertEqual(self.request_log(), "")
                 self.assertEqual(self.origin.requests, [])
+
+    def test_ping_through_dispatcher_prints_pong_and_exits_4_on_api_refusal(self):
+        account_id = "3f2b8c1e-5d4a-4c7b-9e1f-0a2b3c4d5e6f"
+        self.origin.response = (200, {"Content-Type": "text/plain"}, b"pong")
+        res = self.run_dispatcher(f"ping {account_id}")
+        self.assertEqual(
+            self.handoff_calls(),
+            [["--non-interactive", "-u", "root", "--", str(self.writer), "ping", account_id]],
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, "pong")
+        self.assertEqual(res.stderr, "")
+        self.assertEqual(json.loads(self.origin.requests[0]["body"]), {"accountId": account_id})
+
+        for bad_id, status, payload in (
+            (account_id, 403, b'{"code":"not_qa_fixture"}'),
+            ("a" * 37, 400, b'{"code":"invalid_request"}'),
+            ("a" * 64, 400, b'{"code":"invalid_request"}'),
+        ):
+            with self.subTest(bad_id_len=len(bad_id), status=status):
+                self.origin.response = (status, {"Content-Type": "application/json"}, payload)
+                res = self.run_dispatcher(f"ping {bad_id}")
+                self.assertEqual(
+                    self.handoff_calls(),
+                    [["--non-interactive", "-u", "root", "--", str(self.writer), "ping", bad_id]],
+                )
+                self.assertEqual(res.returncode, 4, res.stderr)
+                self.assertEqual(res.stdout, payload.decode())
+                self.assertEqual(res.stderr, f"{NAME}: ping: HTTP {status}\n")
+                self.assertEqual(json.loads(self.origin.requests[0]["body"]), {"accountId": bad_id})
 
 
 class WriterSource(unittest.TestCase):

@@ -11,6 +11,7 @@
 #
 # Grammar (flags come after the positionals):
 #   me
+#   ping <accountId>
 #   cell-create <shape> <jurisdiction> [size] [--env dev|devstage]
 #   cell-retry <host>
 #   cell-delete-failed <host> --remove-backups|--keep-backups
@@ -92,6 +93,7 @@ optional=
 flags=none
 case "$cmd" in
   me) kinds=() ;;
+  ping) kinds=(id) ;;
   cell-create) kinds=(slug slug) optional=slug flags=env ;;
   cell-retry) kinds=(host) ;;
   cell-delete-failed | cell-remove) kinds=(host) flags=backups ;;
@@ -159,6 +161,10 @@ method=POST
 fields=()
 case "$cmd" in
   me) method=GET path=/me ;;
+  ping)
+    path=/provisioning/ping
+    fields=(--arg accountId "${pos[0]}")
+    ;;
   cell-create)
     path=/provisioning/cell-create
     fields=(--arg env "${env:-dev}" --arg jurisdiction "${pos[1]}" --arg shape "${pos[0]}")
