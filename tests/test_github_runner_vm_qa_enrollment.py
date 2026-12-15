@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""OFF-1896: the QA runner (VM 8006) enrolls on its own auth key and tag set.
+"""OFF-1896 / OFF-1701: the QA runner (VM 8006) enrolls on its own auth key and tag.
 
 The github-runner-vm role renders one cloud-init snippet per runner VM, and the
 snippet writes the tailscale-auth.service enrollment unit. VM 8006
-(officina-qa-runner-1) must enroll with its own auth key and advertise both
-tag:officina-ci and tag:officina-qa-runner; every other runner keeps the shared
-key and tag:officina-ci alone. A missing QA key must stop the run before the QA
-snippet or the installed unit is written, never falling back to the shared key.
+(officina-qa-runner-1) must enroll with its own auth key and advertise
+tag:officina-qa-runner alone (not tag:officina-ci); every other runner keeps
+the shared key and tag:officina-ci alone. A missing QA key must stop the run
+before the QA snippet or the installed unit is written, never falling back to
+the shared key.
 
 The repository has no Ansible in its test environment, so these tests render the
 role's templates and evaluate its task expressions with Jinja2 the way Ansible
@@ -37,7 +38,7 @@ UNIT_PATH = "/etc/systemd/system/tailscale-auth.service"
 SHARED_KEY = "tskey-auth-TEST-SHARED-0000"
 QA_KEY = "tskey-auth-TEST-QA-1111"
 QA_VMID = 8006
-QA_TAGS = "tag:officina-ci,tag:officina-qa-runner"
+QA_TAGS = "tag:officina-qa-runner"
 
 UNIT = """\
 [Unit]
@@ -165,13 +166,15 @@ def vm(vmid):
 
 
 class PerVmEnrollmentUnitTest(unittest.TestCase):
-    def test_qa_runner_unit_uses_its_own_key_and_both_tags(self):
+    def test_qa_runner_unit_uses_its_own_key_and_qa_tag_only(self):
         qa = vm(QA_VMID)
         snippet = render_snippet(context(), qa)
+        unit = unit_of(snippet)
         self.assertEqual(
-            unit_of(snippet),
+            unit,
             UNIT.format(key=QA_KEY, name="officina-qa-runner-1", tags=QA_TAGS),
         )
+        self.assertNotIn("tag:officina-ci", unit, "the QA runner unit must not advertise tag:officina-ci")
         self.assertNotIn(SHARED_KEY, snippet, "the QA snippet must not carry the shared key")
 
     def test_other_runner_units_keep_shared_key_and_single_tag(self):
