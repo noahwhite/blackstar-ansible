@@ -187,7 +187,7 @@
 
 # --- Infisical CLI ----------------------------------------------------------
 # The box pulls QA credentials from self-hosted Infisical over the tailnet
-# (tag:officina-ci -> infisical:443). The universal-auth QA identity's
+# (tag:officina-qa-runner -> tag:infisical:443). The universal-auth QA identity's
 # client_id/secret are delivered out of band (Tofu provisions the identity);
 # this role only installs the CLI.
 - name: Check for the Infisical CLI

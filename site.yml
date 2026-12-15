@@ -59,8 +59,8 @@
   roles:
     - github-runner-vm
 
-# OFF-1896: install the QA runner's enrollment unit (its own key, tag:officina-ci
-# plus tag:officina-qa-runner) on the EXISTING VM 8006 in place, through the
+# OFF-1896 / OFF-1701: install the QA runner's enrollment unit (its own key,
+# tag:officina-qa-runner only) on the EXISTING VM 8006 in place, through the
 # QEMU guest agent. Touches VM 8006 only and needs only the QA runner's key.
 # Opt-in like the runner play: it fires solely with `--tags qa-runner-unit` and
 # --extra-vars 'officina_qa_runner_tailscale_authkey={{ lookup("env","TS_QA_AUTH_KEY") }}'.
