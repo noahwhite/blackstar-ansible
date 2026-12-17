@@ -4,10 +4,13 @@ Deployment review of "qa-operator-write qa-cancel-run hits nonexistent route and
 
 - Path: deployed.
 - Build: blackstar-ansible `main` 787fcc2 (PR #86 merge; reviewed head 6c2cc4e).
-  The installed `/usr/local/sbin/qa-operator-write` on `officina-qa-runner-1` has SHA-256 8863868061e5162c, the same as `roles/qa-runner/files/qa-operator-write` at 787fcc2.
+  The installed `/usr/local/sbin/qa-operator-write` on `officina-qa-runner-1` has SHA-256 8863868061e5162cc74cb175194ea4fd581e53832da73116d0fcbb591ade438e, the same as `roles/qa-runner/files/qa-operator-write` at 787fcc2.
 - Environment: `officina-qa-runner-1` with the `qa-runner` role, writing to the dev operator API at `admin.dev-officina.work`.
 - Operator contract source: officina-site `develop` 7886aff.
-- Method: live commands ran as `tailscale ssh qa-operator@officina-qa-runner-1 '<command>'` from the agent container; unit tests ran at 787fcc2 in the agent container.
+- Method: every live probe ran from the agent container over Tailscale SSH.
+  The installed-file hash (`sha256sum`), the smoke canary (`sudo qa-canary`) and the read-only job listing (`sudo qa-run`) ran as `qa`.
+  The `qa-cancel-run` and `me` commands ran as `qa-operator`, through its dispatcher login shell, as `tailscale ssh qa-operator@officina-qa-runner-1 '<command>'`.
+  The unit tests ran at 787fcc2 in the agent container.
 - Fixtures: the finished dev cell build job c520cd7d-8311-478a-ac05-19a809590e35 (succeeded 2026-11-30), the unknown job id 00000000-0000-0000-0000-000000002011, and the step `publish_tokens`.
 - Smoke: `sudo qa-canary` was green on every lane at 05:21:56Z.
 - Verified: 2026-12-17, 05:21Z to 05:25Z.
@@ -31,5 +34,5 @@ Deployment review of "qa-operator-write qa-cancel-run hits nonexistent route and
 
 ## Notes
 
-`qa-operator me` returns 403 `forbidden` for the writer token.
+The `me` command, run as `qa-operator`, returns 403 `forbidden` for the writer token.
 That is by design (OFF-2013) and this fix does not change it.
