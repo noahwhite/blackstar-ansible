@@ -180,8 +180,9 @@ case "$cmd" in
     ;;
   job-resume) path=/provisioning/jobs/${pos[0]}/resume ;;
   qa-cancel-run)
-    path=/provisioning/jobs/${pos[0]}/qa-cancel-run
-    fields=(--arg afterStep "${pos[1]}")
+    # Operator API (OFF-2011): POST /api/admin/provisioning/jobs/{jobId}/cell-cancel with CellCancelRequest(step).
+    path=/provisioning/jobs/${pos[0]}/cell-cancel
+    fields=(--arg step "${pos[1]}")
     ;;
   tenant-deprovision | deprovision-retry)
     path=/provisioning/deprovision

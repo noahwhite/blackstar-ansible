@@ -69,8 +69,8 @@ CONTRACT = [
     (["cell-remove", HOST, "--keep-backups"], "POST", "/provisioning/cell-remove",
      {"hostName": HOST, "env": "dev", "removeBackups": False}),
     (["job-resume", "job-42"], "POST", "/provisioning/jobs/job-42/resume", None),
-    (["qa-cancel-run", "job-42", "deploy"], "POST", "/provisioning/jobs/job-42/qa-cancel-run",
-     {"afterStep": "deploy"}),
+    (["qa-cancel-run", "job-42", "deploy"], "POST", "/provisioning/jobs/job-42/cell-cancel",
+     {"step": "deploy"}),
     (["tenant-deprovision", "t-77"], "POST", "/provisioning/deprovision", {"tenantId": "t-77", "env": "dev"}),
     (["deprovision-retry", "t-77"], "POST", "/provisioning/deprovision-retry", {"tenantId": "t-77", "env": "dev"}),
     # The --env forms, both values.
