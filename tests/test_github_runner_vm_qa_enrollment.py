@@ -4,8 +4,9 @@
 The github-runner-vm role renders one cloud-init snippet per runner VM, and the
 snippet writes the tailscale-auth.service enrollment unit. VM 8006
 (officina-qa-runner-1) must enroll with its own auth key and advertise
-tag:officina-qa-runner alone (not tag:officina-ci); every other runner keeps
-the shared key and tag:officina-ci alone. A missing QA key must stop the run
+tag:officina-qa-runner alone (not tag:officina-ci). The dev and prod CI pools
+(OFF-1956) each enroll on their own key and tag; the remaining runners keep the
+shared key and tag:officina-ci alone. A missing QA key must stop the run
 before the QA snippet or the installed unit is written, never falling back to
 the shared key.
 
@@ -39,6 +40,15 @@ SHARED_KEY = "tskey-auth-TEST-SHARED-0000"
 QA_KEY = "tskey-auth-TEST-QA-1111"
 QA_VMID = 8006
 QA_TAGS = "tag:officina-qa-runner"
+DEV_KEY = "tskey-auth-TEST-DEV-2222"
+PROD_KEY = "tskey-auth-TEST-PROD-3333"
+# OFF-1956: vmid -> the only key and tag that runner may enroll with.
+TIER_POOLS = {
+    8002: (DEV_KEY, "tag:officina-ci-dev"),
+    8003: (DEV_KEY, "tag:officina-ci-dev"),
+    8007: (PROD_KEY, "tag:officina-ci-prod"),
+    8008: (PROD_KEY, "tag:officina-ci-prod"),
+}
 
 UNIT = """\
 [Unit]
@@ -60,11 +70,13 @@ def defaults():
     return yaml.safe_load(DEFAULTS.read_text())
 
 
-def context(shared=SHARED_KEY, qa=QA_KEY):
+def context(shared=SHARED_KEY, qa=QA_KEY, dev=DEV_KEY, prod=PROD_KEY):
     """Role defaults overlaid with the --extra-vars an operator passes."""
     ctx = defaults()
     ctx["officina_ci_tailscale_authkey"] = shared
     ctx["officina_qa_runner_tailscale_authkey"] = qa
+    ctx["officina_ci_dev_tailscale_authkey"] = dev
+    ctx["officina_ci_prod_tailscale_authkey"] = prod
     return ctx
 
 
@@ -177,9 +189,22 @@ class PerVmEnrollmentUnitTest(unittest.TestCase):
         self.assertNotIn("tag:officina-ci", unit, "the QA runner unit must not advertise tag:officina-ci")
         self.assertNotIn(SHARED_KEY, snippet, "the QA snippet must not carry the shared key")
 
+    def test_tier_pool_units_use_their_own_key_and_tag_only(self):
+        keys = {SHARED_KEY, QA_KEY, DEV_KEY, PROD_KEY}
+        for vmid, (key, tag) in TIER_POOLS.items():
+            with self.subTest(vm=vmid):
+                snippet = render_snippet(context(), vm(vmid))
+                self.assertEqual(
+                    unit_of(snippet), UNIT.format(key=key, name=vm(vmid)["name"], tags=tag)
+                )
+                for other in keys - {key}:
+                    self.assertNotIn(other, snippet)
+
     def test_other_runner_units_keep_shared_key_and_single_tag(self):
-        others = [v for v in defaults()["runner_vms"] if v["vmid"] != QA_VMID]
-        self.assertEqual(len(others), 7)
+        others = [
+            v for v in defaults()["runner_vms"] if v["vmid"] != QA_VMID and v["vmid"] not in TIER_POOLS
+        ]
+        self.assertEqual([v["vmid"] for v in others], [8001, 8004, 8005])
         for other in others:
             with self.subTest(vm=other["name"]):
                 snippet = render_snippet(context(), other)
@@ -198,6 +223,8 @@ class PerVmEnrollmentUnitTest(unittest.TestCase):
         d = defaults()
         self.assertEqual(d["officina_ci_tailscale_authkey"], "")
         self.assertEqual(d["officina_qa_runner_tailscale_authkey"], "")
+        self.assertEqual(d["officina_ci_dev_tailscale_authkey"], "")
+        self.assertEqual(d["officina_ci_prod_tailscale_authkey"], "")
         self.assertNotIn("tskey-", DEFAULTS.read_text())
 
     def test_runner_vm_entries_name_the_key_variable_not_its_value(self):
@@ -227,11 +254,12 @@ class MainPlayKeyPreconditionTest(unittest.TestCase):
             if "ansible.builtin.assert" in t and "tailscale_authkey_var" in str(t)
         ]
 
-    def evaluate(self, task, ctx):
-        items = native(task["loop"], ctx)
+    def refused(self, task, ctx):
+        """The vmids whose dedicated key the assert refuses."""
         return [
-            all(condition(c, {**ctx, "item": it}) for c in task["ansible.builtin.assert"]["that"])
-            for it in items
+            it["vmid"]
+            for it in native(task["loop"], ctx)
+            if not all(condition(c, {**ctx, "item": it}) for c in task["ansible.builtin.assert"]["that"])
         ]
 
     def test_dedicated_key_assert_runs_before_any_snippet_is_written(self):
@@ -239,29 +267,31 @@ class MainPlayKeyPreconditionTest(unittest.TestCase):
         renders = task_index(self.tasks, renders_snippet, "rendering the snippet")
         self.assertLess(max(asserts), min(renders))
 
-    def test_dedicated_key_assert_fails_without_the_qa_key(self):
+    def test_dedicated_key_assert_fails_without_a_dedicated_key(self):
         (task,) = self.dedicated_key_asserts()
-        self.assertEqual(self.evaluate(task, context(qa="")), [False])
-        self.assertEqual(self.evaluate(task, context()), [True])
+        self.assertEqual(self.refused(task, context(qa="")), [QA_VMID])
+        self.assertEqual(self.refused(task, context(dev="")), [8002, 8003])
+        self.assertEqual(self.refused(task, context(prod="")), [8007, 8008])
+        self.assertEqual(self.refused(task, context()), [])
 
     def test_dedicated_key_assert_refuses_malformed_keys(self):
         (task,) = self.dedicated_key_asserts()
         for label, bad in BAD_KEYS.items():
             with self.subTest(key=label):
-                self.assertEqual(self.evaluate(task, context(qa=bad)), [False])
+                self.assertEqual(self.refused(task, context(qa=bad)), [QA_VMID])
 
     def test_dedicated_key_assert_refuses_an_entry_naming_the_shared_key(self):
         (task,) = self.dedicated_key_asserts()
         ctx = context()
         entry = dict(vm(QA_VMID), tailscale_authkey_var="officina_ci_tailscale_authkey")
         ctx["runner_vms"] = [entry if v["vmid"] == QA_VMID else v for v in ctx["runner_vms"]]
-        self.assertEqual(self.evaluate(task, ctx), [False])
+        self.assertEqual(self.refused(task, ctx), [QA_VMID])
 
     def test_dedicated_key_assert_refuses_an_undefined_key_variable(self):
         (task,) = self.dedicated_key_asserts()
         ctx = context()
         del ctx["officina_qa_runner_tailscale_authkey"]
-        self.assertEqual(self.evaluate(task, ctx), [False])
+        self.assertEqual(self.refused(task, ctx), [QA_VMID])
 
     def test_shared_key_assert_refuses_malformed_keys(self):
         (task,) = [

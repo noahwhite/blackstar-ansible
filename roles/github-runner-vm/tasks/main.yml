@@ -19,7 +19,7 @@
       recover from a tailnet reap, so the key must stay valid. Never commit it.
     quiet: true
 
-# OFF-1896: a runner that names its own key variable (the QA runner, VM 8006)
+# OFF-1896: a runner that names its own key variable (the QA runner, the tier pools)
 # enrolls with that key only. Refuse an empty one here, before any snippet is
 # written, instead of rendering an empty or shared key into its unit. The label
 # keeps the loop item out of the output; the item holds the variable's name,
