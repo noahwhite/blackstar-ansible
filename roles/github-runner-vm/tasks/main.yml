@@ -1,7 +1,10 @@
 # =============================================================================
 # Preconditions
 # =============================================================================
+# Needed only while a runner_vms entry names no key variable of its own (OFF-1956).
 - name: Assert the officina tailscale auth key was supplied
+  when:
+    - runner_vms | rejectattr('tailscale_authkey_var', 'defined') | list | length > 0
   ansible.builtin.assert:
     that:
       # A Tailscale auth key (tskey-, then letters, digits and dashes) and
@@ -19,7 +22,7 @@
       recover from a tailnet reap, so the key must stay valid. Never commit it.
     quiet: true
 
-# OFF-1896: a runner that names its own key variable (the QA runner, the tier pools)
+# OFF-1896: a runner that names its own key variable (the QA runner, the CI pools)
 # enrolls with that key only. Refuse an empty one here, before any snippet is
 # written, instead of rendering an empty or shared key into its unit. The label
 # keeps the loop item out of the output; the item holds the variable's name,

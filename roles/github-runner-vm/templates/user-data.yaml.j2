@@ -54,8 +54,8 @@ write_files:
 {# OFF-1896 / OFF-1701: a runner_vms entry may name its own auth key variable
    (tailscale_authkey_var) and tag set (tailscale_tags); the QA runner (VM 8006)
    does, and advertises tag:officina-qa-runner only (removing tag:officina-ci so
-   agents have no root login). The dev and prod CI pools (OFF-1956) name theirs
-   too. Every other runner keeps the shared
+   agents have no root login). The dev, prod and shared CI pools (OFF-1956) name
+   theirs too. An entry without them uses the old shared
    officina_ci_tailscale_authkey and officina_ci_tailscale_tag. A named key
    variable is used as-is, never replaced by the shared key: an empty one is
    refused by the role's precondition assert before any snippet or unit is

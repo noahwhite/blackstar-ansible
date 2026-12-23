@@ -50,16 +50,17 @@ runner_vm_sshkeys: []
 
 # --- The officina -> blackstar secrets ----------------------------------------
 # Four auth keys, each passed via --extra-vars and never committed:
-#   - officina_ci_tailscale_authkey: the SHARED key of the shared-services pool.
-#   - officina_ci_dev_tailscale_authkey, officina_ci_prod_tailscale_authkey: the
-#     dev and prod CI pools' keys (OFF-1956).
+#   - officina_ci_dev_tailscale_authkey, officina_ci_prod_tailscale_authkey,
+#     officina_ci_shared_tailscale_authkey: the dev, prod and shared-services CI
+#     pools' keys (OFF-1956).
 #   - officina_qa_runner_tailscale_authkey: the QA runner's OWN key (OFF-1896).
 # A runner_vms entry names its own key variable in `tailscale_authkey_var` and
-# its own tag set in `tailscale_tags`; an entry without them uses the shared key
-# and officina_ci_tailscale_tag. Entries carry the variable NAME, never a key,
-# because loop items can reach task output.
+# its own tag set in `tailscale_tags`; an entry without them uses the old shared
+# key (officina_ci_tailscale_authkey) and officina_ci_tailscale_tag. No entry
+# does today. Entries carry the variable NAME, never a key, because loop items
+# can reach task output.
 #
-# Shared key: reusable, ephemeral, pre-tagged (tag:officina-ci) tailscale auth key from
+# Old shared key: reusable, ephemeral, pre-tagged (tag:officina-ci) tailscale auth key from
 # officina BWS — the same key profile the Hetzner runners use (max 90-day
 # expiry, rotated on that cadence; NOT minted-and-revoked per run). Reusable so
 # one play run enrols both VMs, and a still-valid BWS key re-enrols a rebuilt or
@@ -68,8 +69,8 @@ runner_vm_sshkeys: []
 # window. OFF-904: after such a reap the node is gone server-side, so the guest's
 # tailscale-auth.service re-runs `tailscale up` with this key on EVERY boot to
 # self-heal — which is why the key must stay valid (it is reused, not per-run).
-# REQUIRED via --extra-vars for the full runner play; asserted non-empty;
-# templated into the (uncommitted, node-local) snippet at run time. NEVER commit
+# REQUIRED via --extra-vars for the full runner play when an entry uses it;
+# asserted non-empty then; templated into the (uncommitted, node-local) snippet at run time. NEVER commit
 # a value here.
 officina_ci_tailscale_authkey: ""
 
@@ -82,19 +83,20 @@ officina_ci_tailscale_authkey: ""
 # NEVER commit a value here.
 officina_qa_runner_tailscale_authkey: ""
 
-# Tier pool keys (OFF-1956): the same key profile, each minted for its pool's tag
+# CI pool keys (OFF-1956): the same key profile, each minted for its pool's tag
 # only. A job's `docker run --network host` reaches the tailnet as the runner VM,
 # so a VM must hold no tag of a tier its jobs do not serve.
 # NEVER commit a value here.
 officina_ci_dev_tailscale_authkey: ""
 officina_ci_prod_tailscale_authkey: ""
+officina_ci_shared_tailscale_authkey: ""
 
 # The VM the in-place qa-runner-unit path (tasks/qa-runner-unit.yml) targets.
 # That path also requires the entry to name its own key variable, so it cannot
-# install a unit on a shared-key runner.
+# install a unit on a runner that uses the old shared key.
 runner_vm_qa_vmid: 8006
 
-# The shared tailnet tag the shared key is minted for. tailscale-auth.service
+# The tailnet tag the old shared key is minted for. tailscale-auth.service
 # must pass a VM's tag set (its `tailscale_tags`, else this tag) as
 # --advertise-tags on every re-auth: once a node has advertised a tag, a bare
 # `tailscale up` (no --advertise-tags) is refused with "changing settings ...
@@ -111,10 +113,17 @@ officina_ci_tailscale_tag: "tag:officina-ci"
 # which are off the 10G cluster net) - e.g. storage: local-lvm. Optional
 # `tailscale_authkey_var` (the NAME of the variable holding the VM's own auth
 # key) and `tailscale_tags` (comma-separated) give a VM its own enrollment;
-# without them the VM uses the shared key and tag.
+# without them the VM uses the old shared key and tag.
 runner_vms:
-  - {vmid: 8001, name: officina-runner-1, node: pve05.home.arpa, cores: 4, memory: 8192, disk: 80}
-  # OFF-1956: runners 2 and 3 are the dev pool, 6 and 7 the prod pool.
+  # OFF-1956: runners 2 and 3 are the dev pool, 6 and 7 the prod pool, and
+  # 1, 4, 5 and 8 the shared-services pool.
+  - {vmid: 8001, name: officina-runner-1, node: pve05.home.arpa, cores: 4, memory: 8192, disk: 80,
+     tailscale_authkey_var: officina_ci_shared_tailscale_authkey, tailscale_tags: "tag:officina-ci-shared"}
+  # Second Ceph-backed runner on pve05 (20t / 62 GB). Ceph, not local-zfs: the
+  # ed800g9 local-zfs pool is the node's SATA boot SSD, and a runner's write
+  # volume would wear it; the OSDs are on NVMe.
+  - {vmid: 8009, name: officina-runner-8, node: pve05.home.arpa, cores: 4, memory: 8192, disk: 80,
+     tailscale_authkey_var: officina_ci_shared_tailscale_authkey, tailscale_tags: "tag:officina-ci-shared"}
   - {vmid: 8002, name: officina-runner-2, node: pve06.home.arpa, cores: 4, memory: 8192, disk: 80,
      tailscale_authkey_var: officina_ci_dev_tailscale_authkey, tailscale_tags: "tag:officina-ci-dev"}
   - {vmid: 8003, name: officina-runner-3, node: pve07.home.arpa, cores: 4, memory: 8192, disk: 80,
@@ -122,8 +131,10 @@ runner_vms:
   # m75q nodes — no Ceph access, so the disk lives on node-local ZFS (clone on
   # the template owner, then migrate). pve01 (Ryzen 7, 16t) + pve04 (Ryzen 5
   # 5650GE, 12t) are the strongest m75q.
-  - {vmid: 8004, name: officina-runner-4, node: pve01.home.arpa, cores: 4, memory: 8192, disk: 80, storage: local-zfs}
-  - {vmid: 8005, name: officina-runner-5, node: pve04.home.arpa, cores: 4, memory: 8192, disk: 80, storage: local-zfs}
+  - {vmid: 8004, name: officina-runner-4, node: pve01.home.arpa, cores: 4, memory: 8192, disk: 80, storage: local-zfs,
+     tailscale_authkey_var: officina_ci_shared_tailscale_authkey, tailscale_tags: "tag:officina-ci-shared"}
+  - {vmid: 8005, name: officina-runner-5, node: pve04.home.arpa, cores: 4, memory: 8192, disk: 80, storage: local-zfs,
+     tailscale_authkey_var: officina_ci_shared_tailscale_authkey, tailscale_tags: "tag:officina-ci-shared"}
   # pve02 (8t) + pve03 (12t) complete the m75q set. 4 vCPU / 8 GB fits both
   # beside their other guests (31 GB each; pve03 also hosts the QA runner below).
   - {vmid: 8007, name: officina-runner-6, node: pve02.home.arpa, cores: 4, memory: 8192, disk: 80, storage: local-zfs,
