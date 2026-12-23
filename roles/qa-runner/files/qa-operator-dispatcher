@@ -106,19 +106,36 @@ case ${words[0]} in
       esac
     fi
     ;;
-  cell-retry)
-    # cell-retry <host>
-    [ "$n" -eq 2 ] || refuse 'refusing: cell-retry takes <host>'
+  cell-retry | cell-delete-failed | cell-remove)
+    # cell-retry <host> [--env dev|devstage]
+    # cell-delete-failed|cell-remove <host> --remove-backups|--keep-backups [--env dev|devstage]
+    # The two flags of the delete commands come in either order.
+    [ "$n" -ge 2 ] || refuse "refusing: ${words[0]} takes <host>"
     pos_ok "${words[1]}" host || refuse 'refusing: invalid host'
-    ;;
-  cell-delete-failed | cell-remove)
-    # cell-delete-failed|cell-remove <host> --remove-backups|--keep-backups
-    [ "$n" -eq 3 ] || refuse "refusing: ${words[0]} takes <host> --remove-backups|--keep-backups"
-    pos_ok "${words[1]}" host || refuse 'refusing: invalid host'
-    case ${words[2]} in
-      --remove-backups | --keep-backups) ;;
-      *) refuse "refusing: ${words[0]} takes exactly one of --remove-backups, --keep-backups" ;;
-    esac
+    env=
+    backups=
+    i=2
+    while [ "$i" -lt "$n" ]; do
+      case ${words[i]} in
+        --env)
+          [ -z "$env" ] || refuse 'refusing: --env given twice'
+          i=$((i + 1))
+          [ "$i" -lt "$n" ] || refuse 'refusing: --env takes a value after it'
+          env_ok "${words[i]}" || refuse 'refusing: --env takes dev or devstage'
+          env=${words[i]}
+          ;;
+        --remove-backups | --keep-backups)
+          [ "${words[0]}" != cell-retry ] || refuse 'refusing: cell-retry takes only [--env dev|devstage]'
+          [ -z "$backups" ] || refuse "refusing: ${words[0]} takes exactly one of --remove-backups, --keep-backups"
+          backups=${words[i]}
+          ;;
+        -*) refuse "refusing: unknown flag ${words[i]:0:64}" ;;
+        *) refuse 'refusing: too many arguments' ;;
+      esac
+      i=$((i + 1))
+    done
+    [ "${words[0]}" = cell-retry ] || [ -n "$backups" ] ||
+      refuse "refusing: ${words[0]} takes exactly one of --remove-backups, --keep-backups"
     ;;
   job-resume)
     # job-resume <jobId>

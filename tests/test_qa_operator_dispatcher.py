@@ -43,11 +43,17 @@ COMMANDS = {
     "tenant-deprovision": ["t-77"],
     "deprovision-retry": ["t-77"],
 }
-# Every allowlisted command with its --env form appended (two words).
+# Every command that takes --env, on the delete commands in either order with the backup flag.
 ENV_FORMS = [
     ("cell-create", ["small-1", "home", "--env", "devstage"]),
     ("tenant-deprovision", ["t-77", "--env", "dev"]),
     ("deprovision-retry", ["t-77", "--env", "devstage"]),
+    ("cell-retry", ["qa-cell-01.dev.example", "--env", "dev"]),
+    ("cell-retry", ["qa-cell-01.dev.example", "--env", "devstage"]),
+    ("cell-delete-failed", ["qa-cell-01.dev.example", "--remove-backups", "--env", "devstage"]),
+    ("cell-delete-failed", ["qa-cell-01.dev.example", "--env", "devstage", "--remove-backups"]),
+    ("cell-remove", ["qa-cell-01.dev.example", "--keep-backups", "--env", "devstage"]),
+    ("cell-remove", ["qa-cell-01.dev.example", "--env", "devstage", "--keep-backups"]),
 ]
 
 
@@ -186,7 +192,7 @@ class DispatcherGrammarAccepts(DispatcherCase):
 
     def test_env_forms_are_handed_off(self):
         for command, args in ENV_FORMS:
-            with self.subTest(command=command):
+            with self.subTest(command=command, args=args):
                 self.assert_handoff([command, *args])
 
     def test_cell_create_without_size(self):
@@ -283,17 +289,30 @@ class DispatcherGrammarRefuses(DispatcherCase):
             # unknown flags
             "cell-create small-1 home --force",
             "cell-create small-1 home --env dev --env dev",
-            "cell-retry a --env dev",
+            "cell-retry a --keep-backups",
+            "cell-retry a --force",
+            "cell-retry a --env dev --env dev",
+            "cell-retry a --env dev extra",
+            "cell-remove a --keep-backups --force",
+            "cell-remove a --env dev --keep-backups --env dev",
+            "cell-delete-failed a --env dev --keep-backups extra",
             "ping acct-42 --env dev",
             "ping acct-42 --keep-backups",
             "job-resume j --env dev",
+            "qa-cancel-run j deploy --env dev",
             "tenant-deprovision t --env",
             "tenant-deprovision t --remove-backups",
             "cell-delete-failed qa-cell-01.dev.example --env dev",
             # --env without its value
             "cell-create small-1 home --env",
             "cell-create small-1 home large --env",
+            "cell-retry a --env",
+            "cell-delete-failed a --keep-backups --env",
+            "cell-remove a --env --keep-backups",
             # --env=dev as one word
+            "cell-retry a --env=dev",
+            "cell-delete-failed a --keep-backups --env=dev",
+            "cell-remove a --env=dev --keep-backups",
             "cell-create small-1 home --env=dev",
             "tenant-deprovision t --env=devstage",
             "cell-create small-1 home --env =dev",
@@ -301,6 +320,8 @@ class DispatcherGrammarRefuses(DispatcherCase):
             "cell-delete-failed qa-cell-01.dev.example --keep-backups --remove-backups",
             "cell-delete-failed qa-cell-01.dev.example --remove-backups extra",
             "cell-remove qa-cell-01.dev.example --keep-backups --remove-backups",
+            "cell-remove qa-cell-01.dev.example --keep-backups --keep-backups",
+            "cell-remove qa-cell-01.dev.example --keep-backups --env dev --remove-backups",
             # a dash-prefixed word in a positional slot is an unknown flag
             "cell-create -shape home",
             "cell-retry -host",
@@ -312,6 +333,9 @@ class DispatcherGrammarRefuses(DispatcherCase):
             "tenant-deprovision t --env prod",
             "tenant-deprovision t --env Stage",
             "deprovision-retry t --env DEV",
+            "cell-retry a --env prod",
+            "cell-delete-failed a --env stage --keep-backups",
+            "cell-remove a --keep-backups --env prod",
         ):
             with self.subTest(command=command):
                 self.assert_refused("-c", command)

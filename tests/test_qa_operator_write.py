@@ -90,6 +90,18 @@ CONTRACT = [
      {"tenantId": "t-77", "env": "dev"}),
     (["deprovision-retry", "t-77", "--env", "devstage"], "POST", "/provisioning/deprovision-retry",
      {"tenantId": "t-77", "env": "devstage"}),
+    (["cell-retry", HOST, "--env", "dev"], "POST", "/provisioning/cell-retry", {"hostName": HOST, "env": "dev"}),
+    (["cell-retry", HOST, "--env", "devstage"], "POST", "/provisioning/cell-retry",
+     {"hostName": HOST, "env": "devstage"}),
+    # --env and the backup flag in either order.
+    (["cell-delete-failed", HOST, "--remove-backups", "--env", "devstage"], "POST",
+     "/provisioning/cell-delete-failed", {"hostName": HOST, "env": "devstage", "removeBackups": True}),
+    (["cell-delete-failed", HOST, "--env", "devstage", "--keep-backups"], "POST",
+     "/provisioning/cell-delete-failed", {"hostName": HOST, "env": "devstage", "removeBackups": False}),
+    (["cell-remove", HOST, "--env", "devstage", "--remove-backups"], "POST", "/provisioning/cell-remove",
+     {"hostName": HOST, "env": "devstage", "removeBackups": True}),
+    (["cell-remove", HOST, "--keep-backups", "--env", "devstage"], "POST", "/provisioning/cell-remove",
+     {"hostName": HOST, "env": "devstage", "removeBackups": False}),
 ]
 # Every allowlisted command with one valid word per argument position.
 COMMANDS = [words for words, *_ in CONTRACT]
@@ -1139,16 +1151,22 @@ class WriterRefuses(WriterCase):
             # duplicate
             ["cell-create", "small-1", "home", "--env", "dev", "--env", "dev"],
             ["tenant-deprovision", "t", "--env", "dev", "--env", "devstage"],
+            ["cell-retry", "h", "--env", "dev", "--env", "dev"],
+            ["cell-delete-failed", "h", "--env", "dev", "--keep-backups", "--env", "devstage"],
+            ["cell-remove", "h", "--keep-backups", "--env", "dev", "--keep-backups"],
             ["cell-remove", "h", "--keep-backups", "--keep-backups"],
             ["cell-delete-failed", "h", "--remove-backups", "--remove-backups"],
             # conflicting
             ["cell-remove", "h", "--keep-backups", "--remove-backups"],
             ["cell-delete-failed", "h", "--remove-backups", "--keep-backups"],
+            ["cell-delete-failed", "h", "--remove-backups", "--env", "dev", "--keep-backups"],
             # a flag before the positionals, or a positional after a flag
             ["cell-create", "--env", "dev", "small-1", "home"],
             ["cell-create", "small-1", "--env", "dev", "home"],
             ["cell-create", "small-1", "home", "--env", "dev", "large"],
             ["cell-remove", "--keep-backups", "h"],
+            ["cell-retry", "h", "--env", "dev", "extra"],
+            ["cell-remove", "h", "--env", "dev", "--keep-backups", "extra"],
             ["tenant-deprovision", "--env", "dev", "t"],
         ):
             with self.subTest(args=args):
@@ -1158,9 +1176,6 @@ class WriterRefuses(WriterCase):
         for args in (
             ["me", "--env", "dev"],
             ["ping", "acct-42", "--env", "dev"],
-            ["cell-retry", "h", "--env", "dev"],
-            ["cell-delete-failed", "h", "--keep-backups", "--env", "dev"],
-            ["cell-remove", "h", "--env", "dev", "--keep-backups"],
             ["job-resume", "j", "--env", "dev"],
             ["qa-cancel-run", "j", "deploy", "--env", "devstage"],
         ):
@@ -1182,7 +1197,9 @@ class WriterRefuses(WriterCase):
         for value in ("prod", "stage", "DEV", "Dev", "devstage2", "dev-stage", "production", "d",
                       "--env", "--keep-backups", "-dev"):
             for command in (["cell-create", "small-1", "home"], ["tenant-deprovision", "t"],
-                            ["deprovision-retry", "t"]):
+                            ["deprovision-retry", "t"], ["cell-retry", "h"],
+                            ["cell-delete-failed", "h", "--keep-backups"],
+                            ["cell-remove", "h", "--remove-backups"]):
                 with self.subTest(command=command[0], value=value):
                     self.assert_refused(*command, "--env", value)
 
@@ -1192,6 +1209,9 @@ class WriterRefuses(WriterCase):
             ["cell-create", "small-1", "home", "large", "--env"],
             ["tenant-deprovision", "t", "--env"],
             ["deprovision-retry", "t", "--env"],
+            ["cell-retry", "h", "--env"],
+            ["cell-delete-failed", "h", "--keep-backups", "--env"],
+            ["cell-remove", "h", "--env", "--keep-backups"],
         ):
             with self.subTest(args=args):
                 self.assert_refused(*args)
@@ -1201,6 +1221,9 @@ class WriterRefuses(WriterCase):
             ["cell-create", "small-1", "home", "--env=dev"],
             ["tenant-deprovision", "t", "--env=devstage"],
             ["deprovision-retry", "t", "--env=dev"],
+            ["cell-retry", "h", "--env=dev"],
+            ["cell-delete-failed", "h", "--keep-backups", "--env=dev"],
+            ["cell-remove", "h", "--env=dev", "--keep-backups"],
             ["cell-create", "small-1", "home", "--env", "=dev"],
         ):
             with self.subTest(args=args):
@@ -1209,6 +1232,8 @@ class WriterRefuses(WriterCase):
     def test_missing_backup_flag(self):
         self.assert_refused("cell-delete-failed", "qa-cell-01.dev.example")
         self.assert_refused("cell-remove", "qa-cell-01.dev.example")
+        self.assert_refused("cell-delete-failed", "qa-cell-01.dev.example", "--env", "devstage")
+        self.assert_refused("cell-remove", "qa-cell-01.dev.example", "--env", "devstage")
 
     def test_characters_outside_every_allowlist(self):
         # Shell metacharacters, quotes, backslashes, path characters, whitespace,

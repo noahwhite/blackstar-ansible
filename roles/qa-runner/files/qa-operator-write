@@ -9,13 +9,13 @@
 # scrubs the environment before anything else runs, and the grammar below is
 # validated again here, stricter than the dispatcher, without eval or a shell.
 #
-# Grammar (flags come after the positionals):
+# Grammar (flags come after the positionals, in either order):
 #   me
 #   ping <accountId>
 #   cell-create <shape> <jurisdiction> [size] [--env dev|devstage]
-#   cell-retry <host>
-#   cell-delete-failed <host> --remove-backups|--keep-backups
-#   cell-remove <host> --remove-backups|--keep-backups
+#   cell-retry <host> [--env dev|devstage]
+#   cell-delete-failed <host> --remove-backups|--keep-backups [--env dev|devstage]
+#   cell-remove <host> --remove-backups|--keep-backups [--env dev|devstage]
 #   job-resume <jobId>
 #   qa-cancel-run <jobId> <step>
 #   tenant-deprovision <tenantId> [--env dev|devstage]
@@ -88,15 +88,16 @@ done
 
 cmd=$1
 shift
-# positional kinds, an optional trailing positional kind, and the flag set
+# positional kinds, an optional trailing positional kind, and the flag kinds
+# the command takes (env, backups)
 optional=
-flags=none
+flags=
 case "$cmd" in
   me) kinds=() ;;
   ping) kinds=(id) ;;
   cell-create) kinds=(slug slug) optional=slug flags=env ;;
-  cell-retry) kinds=(host) ;;
-  cell-delete-failed | cell-remove) kinds=(host) flags=backups ;;
+  cell-retry) kinds=(host) flags=env ;;
+  cell-delete-failed | cell-remove) kinds=(host) flags="env backups" ;;
   job-resume) kinds=(id) ;;
   qa-cancel-run) kinds=(id slug) ;;
   tenant-deprovision | deprovision-retry) kinds=(id) flags=env ;;
@@ -133,7 +134,7 @@ while [ "$i" -lt "$count" ]; do
   i=$((i + 1))
   case "$flag" in
     --env)
-      [ "$flags" = env ] || refuse "$cmd does not take --env"
+      [[ $flags == *env* ]] || refuse "$cmd does not take --env"
       [ -z "$env" ] || refuse "--env given twice"
       [ "$i" -lt "$count" ] || refuse "--env takes a value after it"
       case "${args[i]}" in
@@ -143,7 +144,7 @@ while [ "$i" -lt "$count" ]; do
       i=$((i + 1))
       ;;
     --remove-backups | --keep-backups)
-      [ "$flags" = backups ] || refuse "$cmd does not take $flag"
+      [[ $flags == *backups* ]] || refuse "$cmd does not take $flag"
       [ -z "$backups" ] || refuse "--remove-backups and --keep-backups: exactly one, once"
       backups=$flag
       ;;
@@ -151,7 +152,7 @@ while [ "$i" -lt "$count" ]; do
     *) refuse "$cmd: positional argument after a flag" ;;
   esac
 done
-[ "$flags" != backups ] || [ -n "$backups" ] || refuse "$cmd needs --remove-backups or --keep-backups"
+[[ $flags != *backups* ]] || [ -n "$backups" ] || refuse "$cmd needs --remove-backups or --keep-backups"
 
 # The request contract: one method, path and JSON body per command. Every
 # word in a path or body has passed its allowlist above.
@@ -172,11 +173,11 @@ case "$cmd" in
     ;;
   cell-retry)
     path=/provisioning/cell-retry
-    fields=(--arg hostName "${pos[0]}" --arg env dev)
+    fields=(--arg hostName "${pos[0]}" --arg env "${env:-dev}")
     ;;
   cell-delete-failed | cell-remove)
     path=/provisioning/$cmd
-    fields=(--arg hostName "${pos[0]}" --arg env dev --argjson removeBackups "$remove_backups")
+    fields=(--arg hostName "${pos[0]}" --arg env "${env:-dev}" --argjson removeBackups "$remove_backups")
     ;;
   job-resume) path=/provisioning/jobs/${pos[0]}/resume ;;
   qa-cancel-run)
