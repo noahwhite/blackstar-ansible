@@ -47,9 +47,9 @@
 
 # GitHub Actions runner VMs for officina-site CI. Opt-in only: the `never` tag
 # keeps this play out of default runs, so it fires solely with `--tags runners`
-# and the officina tailscale auth keys passed via --extra-vars: the shared key
-# and, because it renders VM 8006's snippet too, the QA runner's own key
-# (OFF-1896). Runs on the cluster/template-owner node (pve05); clones are
+# and the officina tailscale auth keys passed via --extra-vars: it renders every
+# VM's snippet, so it needs the shared key, the QA runner's own key (OFF-1896)
+# and the dev and prod pool keys (OFF-1956). Runs on the cluster/template-owner node (pve05); clones are
 # placed per runner_vms.node.
 - name: GitHub Actions runner VMs (officina CI)
   hosts: pve05.home.arpa

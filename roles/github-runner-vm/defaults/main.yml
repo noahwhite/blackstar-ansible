@@ -49,8 +49,10 @@ runner_vm_ciuser: noah
 runner_vm_sshkeys: []
 
 # --- The officina -> blackstar secrets ----------------------------------------
-# Two auth keys, each passed via --extra-vars and never committed:
-#   - officina_ci_tailscale_authkey: the SHARED key every CI runner uses.
+# Four auth keys, each passed via --extra-vars and never committed:
+#   - officina_ci_tailscale_authkey: the SHARED key of the shared-services pool.
+#   - officina_ci_dev_tailscale_authkey, officina_ci_prod_tailscale_authkey: the
+#     dev and prod CI pools' keys (OFF-1956).
 #   - officina_qa_runner_tailscale_authkey: the QA runner's OWN key (OFF-1896).
 # A runner_vms entry names its own key variable in `tailscale_authkey_var` and
 # its own tag set in `tailscale_tags`; an entry without them uses the shared key
@@ -80,6 +82,13 @@ officina_ci_tailscale_authkey: ""
 # NEVER commit a value here.
 officina_qa_runner_tailscale_authkey: ""
 
+# Tier pool keys (OFF-1956): the same key profile, each minted for its pool's tag
+# only. A job's `docker run --network host` reaches the tailnet as the runner VM,
+# so a VM must hold no tag of a tier its jobs do not serve.
+# NEVER commit a value here.
+officina_ci_dev_tailscale_authkey: ""
+officina_ci_prod_tailscale_authkey: ""
+
 # The VM the in-place qa-runner-unit path (tasks/qa-runner-unit.yml) targets.
 # That path also requires the entry to name its own key variable, so it cannot
 # install a unit on a shared-key runner.
@@ -105,8 +114,11 @@ officina_ci_tailscale_tag: "tag:officina-ci"
 # without them the VM uses the shared key and tag.
 runner_vms:
   - {vmid: 8001, name: officina-runner-1, node: pve05.home.arpa, cores: 4, memory: 8192, disk: 80}
-  - {vmid: 8002, name: officina-runner-2, node: pve06.home.arpa, cores: 4, memory: 8192, disk: 80}
-  - {vmid: 8003, name: officina-runner-3, node: pve07.home.arpa, cores: 4, memory: 8192, disk: 80}
+  # OFF-1956: runners 2 and 3 are the dev pool, 6 and 7 the prod pool.
+  - {vmid: 8002, name: officina-runner-2, node: pve06.home.arpa, cores: 4, memory: 8192, disk: 80,
+     tailscale_authkey_var: officina_ci_dev_tailscale_authkey, tailscale_tags: "tag:officina-ci-dev"}
+  - {vmid: 8003, name: officina-runner-3, node: pve07.home.arpa, cores: 4, memory: 8192, disk: 80,
+     tailscale_authkey_var: officina_ci_dev_tailscale_authkey, tailscale_tags: "tag:officina-ci-dev"}
   # m75q nodes — no Ceph access, so the disk lives on node-local ZFS (clone on
   # the template owner, then migrate). pve01 (Ryzen 7, 16t) + pve04 (Ryzen 5
   # 5650GE, 12t) are the strongest m75q.
@@ -114,8 +126,10 @@ runner_vms:
   - {vmid: 8005, name: officina-runner-5, node: pve04.home.arpa, cores: 4, memory: 8192, disk: 80, storage: local-zfs}
   # pve02 (8t) + pve03 (12t) complete the m75q set. 4 vCPU / 8 GB fits both
   # beside their other guests (31 GB each; pve03 also hosts the QA runner below).
-  - {vmid: 8007, name: officina-runner-6, node: pve02.home.arpa, cores: 4, memory: 8192, disk: 80, storage: local-zfs}
-  - {vmid: 8008, name: officina-runner-7, node: pve03.home.arpa, cores: 4, memory: 8192, disk: 80, storage: local-zfs}
+  - {vmid: 8007, name: officina-runner-6, node: pve02.home.arpa, cores: 4, memory: 8192, disk: 80, storage: local-zfs,
+     tailscale_authkey_var: officina_ci_prod_tailscale_authkey, tailscale_tags: "tag:officina-ci-prod"}
+  - {vmid: 8008, name: officina-runner-7, node: pve03.home.arpa, cores: 4, memory: 8192, disk: 80, storage: local-zfs,
+     tailscale_authkey_var: officina_ci_prod_tailscale_authkey, tailscale_tags: "tag:officina-ci-prod"}
   # Automated-QA runner (officina OFF-856). Same VM birth as the CI runners, on
   # pve03 (local-zfs, no Ceph). It shares the home FiOS egress 173.48.235.97 (already WAF-allowlisted
   # on dev). At enrollment it must carry a distinct `qa` runner label (officina-cicd
