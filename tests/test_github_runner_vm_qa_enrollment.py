@@ -5,8 +5,8 @@ The github-runner-vm role renders one cloud-init snippet per runner VM, and the
 snippet writes the tailscale-auth.service enrollment unit. VM 8006
 (officina-qa-runner-1) must enroll with its own auth key and advertise
 tag:officina-qa-runner alone (not tag:officina-ci). The dev, prod and shared CI
-pools (OFF-1956) each enroll on their own key and tag; an entry that names none
-falls back to the old shared key and tag:officina-ci. A missing QA key must stop the run
+pools (OFF-1956) each enroll on their own key and tag. Missing or legacy
+assignments must stop the run
 before the QA snippet or the installed unit is written, never falling back to
 the shared key.
 
@@ -187,6 +187,14 @@ def vm_without_own_key(vmid):
     return {k: v for k, v in vm(vmid).items() if k not in ("tailscale_authkey_var", "tailscale_tags")}
 
 
+def invalid_enrollments(vmid):
+    entry = vm(vmid)
+    yield vm_without_own_key(vmid)
+    yield {k: v for k, v in entry.items() if k != "tailscale_tags"}
+    for tag in ("", "tag:officina-ci", "tag:officina-ci-prod", entry["tailscale_tags"] + ",tag:officina-ci"):
+        yield dict(entry, tailscale_tags=tag)
+
+
 class PerVmEnrollmentUnitTest(unittest.TestCase):
     def test_qa_runner_unit_uses_its_own_key_and_qa_tag_only(self):
         qa = vm(QA_VMID)
@@ -211,12 +219,12 @@ class PerVmEnrollmentUnitTest(unittest.TestCase):
                 for other in keys - {key}:
                     self.assertNotIn(other, snippet)
 
-    def test_a_runner_without_its_own_key_falls_back_to_the_old_shared_key_and_tag(self):
-        snippet = render_snippet(context(), vm_without_own_key(8001))
-        self.assertEqual(
-            unit_of(snippet),
-            UNIT.format(key=SHARED_KEY, name="officina-runner-1", tags="tag:officina-ci"),
-        )
+    def test_runner_requires_an_explicit_tag_and_key_variable(self):
+        for field in ("tailscale_tags", "tailscale_authkey_var"):
+            entry = vm(8001)
+            del entry[field]
+            with self.subTest(field=field), self.assertRaises(jinja2.UndefinedError):
+                render_snippet(context(), entry)
 
     def test_missing_qa_key_never_falls_back_to_the_shared_key(self):
         snippet = render_snippet(context(qa=""), vm(QA_VMID))
@@ -225,7 +233,8 @@ class PerVmEnrollmentUnitTest(unittest.TestCase):
 
     def test_committed_defaults_hold_no_key_value(self):
         d = defaults()
-        self.assertEqual(d["officina_ci_tailscale_authkey"], "")
+        self.assertNotIn("officina_ci_tailscale_authkey", d)
+        self.assertNotIn("officina_ci_tailscale_tag", d)
         self.assertEqual(d["officina_qa_runner_tailscale_authkey"], "")
         self.assertEqual(d["officina_ci_dev_tailscale_authkey"], "")
         self.assertEqual(d["officina_ci_prod_tailscale_authkey"], "")
@@ -299,30 +308,11 @@ class MainPlayKeyPreconditionTest(unittest.TestCase):
         del ctx["officina_qa_runner_tailscale_authkey"]
         self.assertEqual(self.refused(task, ctx), [QA_VMID])
 
-    def shared_key_assert(self):
-        (task,) = [
-            t
-            for t in self.tasks
-            if "ansible.builtin.assert" in t
-            and "officina_ci_tailscale_authkey" in str(t["ansible.builtin.assert"]["that"])
-            and t not in self.dedicated_key_asserts()
-        ]
-        return task
-
-    def test_old_shared_key_is_required_only_when_a_runner_uses_it(self):
-        when = self.shared_key_assert()["when"]
-        ctx = context()
-        self.assertFalse(holds_all(when, ctx))
-        ctx["runner_vms"] = [vm_without_own_key(8001), vm(QA_VMID)]
-        self.assertTrue(holds_all(when, ctx))
-
-    def test_shared_key_assert_refuses_malformed_keys(self):
-        task = self.shared_key_assert()
-        holds = lambda ctx: all(condition(c, ctx) for c in task["ansible.builtin.assert"]["that"])
-        self.assertTrue(holds(context()))
-        for label, bad in BAD_KEYS.items():
-            with self.subTest(key=label):
-                self.assertFalse(holds(context(shared=bad)))
+    def test_requires_matching_pool_key_and_tag_for_every_runner(self):
+        (task,) = self.dedicated_key_asserts()
+        for entry in invalid_enrollments(8001):
+            with self.subTest(entry=entry):
+                self.assertEqual(self.refused(task, {**context(), "runner_vms": [entry]}), [8001])
 
     def test_dedicated_key_assert_loop_label_hides_the_item(self):
         (task,) = self.dedicated_key_asserts()
@@ -400,6 +390,11 @@ class QaRunnerInPlaceUnitPathTest(unittest.TestCase):
         ctx = context()
         del ctx["officina_qa_runner_tailscale_authkey"]
         self.assertFalse(self.holds(ctx))
+
+    def test_refuses_incomplete_or_mismatched_enrollment(self):
+        for entry in invalid_enrollments(QA_VMID):
+            with self.subTest(entry=entry):
+                self.assertFalse(self.holds({**context(), "runner_vms": [entry]}))
 
     def test_preconditions_refuse_a_shared_key_runner(self):
         ctx = context()
