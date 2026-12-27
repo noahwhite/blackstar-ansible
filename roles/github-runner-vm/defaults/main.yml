@@ -54,33 +54,16 @@ runner_vm_sshkeys: []
 #     officina_ci_shared_tailscale_authkey: the dev, prod and shared-services CI
 #     pools' keys (OFF-1956).
 #   - officina_qa_runner_tailscale_authkey: the QA runner's OWN key (OFF-1896).
-# A runner_vms entry names its own key variable in `tailscale_authkey_var` and
-# its own tag set in `tailscale_tags`; an entry without them uses the old shared
-# key (officina_ci_tailscale_authkey) and officina_ci_tailscale_tag. No entry
-# does today. Entries carry the variable NAME, never a key, because loop items
-# can reach task output.
-#
-# Old shared key: reusable, ephemeral, pre-tagged (tag:officina-ci) tailscale auth key from
-# officina BWS — the same key profile the Hetzner runners use (max 90-day
-# expiry, rotated on that cadence; NOT minted-and-revoked per run). Reusable so
-# one play run enrols both VMs, and a still-valid BWS key re-enrols a rebuilt or
-# long-powered-off runner. Ephemeral nodes persist across normal reboots
-# (tailscaled keeps its node key); removal only fires after a sustained offline
-# window. OFF-904: after such a reap the node is gone server-side, so the guest's
-# tailscale-auth.service re-runs `tailscale up` with this key on EVERY boot to
-# self-heal — which is why the key must stay valid (it is reused, not per-run).
-# REQUIRED via --extra-vars for the full runner play when an entry uses it;
-# asserted non-empty then; templated into the (uncommitted, node-local) snippet at run time. NEVER commit
-# a value here.
-officina_ci_tailscale_authkey: ""
+# Every VM must name its pool's key variable and advertise that pool's tag.
+# Loop items can reach task output, so entries carry only variable names.
+runner_vm_tags_by_key:
+  officina_ci_dev_tailscale_authkey: tag:officina-ci-dev
+  officina_ci_prod_tailscale_authkey: tag:officina-ci-prod
+  officina_ci_shared_tailscale_authkey: tag:officina-ci-shared
+  officina_qa_runner_tailscale_authkey: tag:officina-qa-runner
 
-# QA runner key (OFF-1896, narrowed in OFF-1701): the same key profile as the
-# shared key (reusable, ephemeral, 90-day), minted for tag:officina-qa-runner
-# only and kept in officina BWS beside the shared key. VM 8006 names it in
-# `tailscale_authkey_var`, so any run that renders VM 8006's snippet (the full
-# runner play, or the in-place qa-runner-unit path) asserts it non-empty and
-# stops before writing anything; it never falls back to the shared key.
-# NEVER commit a value here.
+# Each key is reusable, ephemeral and pre-tagged for one pool only.
+# The guest reauthenticates on every boot to recover after a tailnet reap.
 officina_qa_runner_tailscale_authkey: ""
 
 # CI pool keys (OFF-1956): the same key profile, each minted for its pool's tag
@@ -92,17 +75,7 @@ officina_ci_prod_tailscale_authkey: ""
 officina_ci_shared_tailscale_authkey: ""
 
 # The VM the in-place qa-runner-unit path (tasks/qa-runner-unit.yml) targets.
-# That path also requires the entry to name its own key variable, so it cannot
-# install a unit on a runner that uses the old shared key.
 runner_vm_qa_vmid: 8006
-
-# The tailnet tag the old shared key is minted for. tailscale-auth.service
-# must pass a VM's tag set (its `tailscale_tags`, else this tag) as
-# --advertise-tags on every re-auth: once a node has advertised a tag, a bare
-# `tailscale up` (no --advertise-tags) is refused with "changing settings ...
-# requires mentioning all non-default flags" and exits non-zero, so a reaped node
-# would fail to self-heal on reboot. Passing the tags makes the re-auth idempotent.
-officina_ci_tailscale_tag: "tag:officina-ci"
 
 # --- The runner VMs ----------------------------------------------------------
 # One GitHub runner per VM (officina sets RUNNER_COUNT=1) — deliberately avoids
@@ -110,10 +83,8 @@ officina_ci_tailscale_tag: "tag:officina-ci"
 # Each entry: {vmid, name, node, cores, memory, disk}. Optional `storage` keys
 # the clone's target storage (default: runner_vm_storage / vm-storage). Set it
 # to a node-local storage for runners on nodes with no Ceph access (the m75q,
-# which are off the 10G cluster net) - e.g. storage: local-lvm. Optional
-# `tailscale_authkey_var` (the NAME of the variable holding the VM's own auth
-# key) and `tailscale_tags` (comma-separated) give a VM its own enrollment;
-# without them the VM uses the old shared key and tag.
+# which are off the 10G cluster net) - e.g. storage: local-lvm.
+# Both tailscale_authkey_var and tailscale_tags are required.
 runner_vms:
   # OFF-1956: runners 2 and 3 are the dev pool, 6 and 7 the prod pool, and
   # 1, 4, 5 and 8 the shared-services pool.
@@ -148,7 +119,7 @@ runner_vms:
   # build jobs; the agent CLIs + Playwright/Chromium are installed on top.
   # OFF-1896 / OFF-1701: it enrolls on its own key and advertises only
   # tag:officina-qa-runner (the tailnet policy from OFF-1699), removing the
-  # shared tag:officina-ci root grant for agents while keeping owner root and
+  # CI root grant for agents while keeping owner root and
   # agent qa/qa-operator access without touching the other runners.
   - {vmid: 8006, name: officina-qa-runner-1, node: pve03.home.arpa, cores: 4, memory: 8192, disk: 80, storage: local-zfs,
      tailscale_authkey_var: officina_qa_runner_tailscale_authkey, tailscale_tags: "tag:officina-qa-runner"}

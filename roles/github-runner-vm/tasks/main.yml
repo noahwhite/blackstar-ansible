@@ -1,49 +1,24 @@
 # =============================================================================
 # Preconditions
 # =============================================================================
-# Needed only while a runner_vms entry names no key variable of its own (OFF-1956).
-- name: Assert the officina tailscale auth key was supplied
-  when:
-    - runner_vms | rejectattr('tailscale_authkey_var', 'defined') | list | length > 0
-  ansible.builtin.assert:
-    that:
-      # A Tailscale auth key (tskey-, then letters, digits and dashes) and
-      # nothing else: a stray newline, quote, backslash or % would break the
-      # snippet's YAML or the unit's ExecStart line.
-      - officina_ci_tailscale_authkey is string
-      - officina_ci_tailscale_authkey is match('^tskey-[A-Za-z0-9-]+$')
-      - officina_ci_tailscale_authkey.split() == [officina_ci_tailscale_authkey]
-    fail_msg: >-
-      officina_ci_tailscale_authkey is empty or malformed (it must be one Tailscale
-      auth key, tskey- then letters, digits and dashes). Supply the reusable, ephemeral
-      tag:officina-ci auth key from officina BWS (the same key the Hetzner
-      runners use, rotated on Tailscale's 90-day cycle) via --extra-vars.
-      OFF-904: the guest re-runs `tailscale up` with this key on every boot to
-      recover from a tailnet reap, so the key must stay valid. Never commit it.
-    quiet: true
-
-# OFF-1896: a runner that names its own key variable (the QA runner, the CI pools)
-# enrolls with that key only. Refuse an empty one here, before any snippet is
-# written, instead of rendering an empty or shared key into its unit. The label
-# keeps the loop item out of the output; the item holds the variable's name,
-# and assert prints no evaluated value.
+# Check every entry before rendering any snippet.
 - name: Assert each runner VM's own tailscale auth key was supplied
   ansible.builtin.assert:
     that:
-      - item.tailscale_authkey_var != 'officina_ci_tailscale_authkey'
+      - item.tailscale_authkey_var is defined
+      - item.tailscale_authkey_var in runner_vm_tags_by_key
+      - item.tailscale_tags is defined
+      - item.tailscale_tags == runner_vm_tags_by_key[item.tailscale_authkey_var]
       - lookup('ansible.builtin.vars', item.tailscale_authkey_var, default='') is string
       - lookup('ansible.builtin.vars', item.tailscale_authkey_var, default='') is match('^tskey-[A-Za-z0-9-]+$')
       - >-
         lookup('ansible.builtin.vars', item.tailscale_authkey_var, default='').split()
         == [lookup('ansible.builtin.vars', item.tailscale_authkey_var, default='')]
     fail_msg: >-
-      {{ item.tailscale_authkey_var }} is empty or malformed (it must be one Tailscale
-      auth key, tskey- then letters, digits and dashes), so {{ item.name }} cannot
-      enroll; the entry must not name the shared key variable. Supply that VM's
-      own tailscale auth key from officina BWS via --extra-vars. It never falls
-      back to the shared key. Never commit it.
+      {{ item.name }} requires an explicit pool tag and its matching key variable
+      with a valid Tailscale auth key from officina BWS.
     quiet: true
-  loop: "{{ runner_vms | selectattr('tailscale_authkey_var', 'defined') | list }}"
+  loop: "{{ runner_vms }}"
   loop_control:
     label: "{{ item.name }}"
 
