@@ -46,11 +46,11 @@ SHARED_POOL_KEY = "tskey-auth-TEST-SHAREDPOOL-4444"
 # OFF-1956: vmid -> the only key and tag that runner may enroll with.
 CI_POOLS = {
     8001: (SHARED_POOL_KEY, "tag:officina-ci-shared"),
-    8004: (SHARED_POOL_KEY, "tag:officina-ci-shared"),
     8005: (SHARED_POOL_KEY, "tag:officina-ci-shared"),
-    8009: (SHARED_POOL_KEY, "tag:officina-ci-shared"),
     8002: (DEV_KEY, "tag:officina-ci-dev"),
     8003: (DEV_KEY, "tag:officina-ci-dev"),
+    8004: (DEV_KEY, "tag:officina-ci-dev"),
+    8009: (DEV_KEY, "tag:officina-ci-dev"),
     8007: (PROD_KEY, "tag:officina-ci-prod"),
     8008: (PROD_KEY, "tag:officina-ci-prod"),
 }
@@ -284,9 +284,9 @@ class MainPlayKeyPreconditionTest(unittest.TestCase):
     def test_dedicated_key_assert_fails_without_a_dedicated_key(self):
         (task,) = self.dedicated_key_asserts()
         self.assertEqual(self.refused(task, context(qa="")), [QA_VMID])
-        self.assertEqual(self.refused(task, context(dev="")), [8002, 8003])
+        self.assertEqual(self.refused(task, context(dev="")), [8009, 8002, 8003, 8004])
         self.assertEqual(self.refused(task, context(prod="")), [8007, 8008])
-        self.assertEqual(self.refused(task, context(shared_pool="")), [8001, 8009, 8004, 8005])
+        self.assertEqual(self.refused(task, context(shared_pool="")), [8001, 8005])
         self.assertEqual(self.refused(task, context()), [])
 
     def test_dedicated_key_assert_refuses_malformed_keys(self):
@@ -403,7 +403,7 @@ class QaRunnerInPlaceUnitPathTest(unittest.TestCase):
         self.assertFalse(self.holds(ctx), "the path must not install a unit on a shared-key runner")
 
     def test_path_accepts_a_shared_pool_runner_with_only_that_pools_key(self):
-        for vmid in (8001, 8004, 8005, 8009):
+        for vmid in (8001, 8005):
             with self.subTest(vm=vmid):
                 ctx = context(shared="", qa="", dev="", prod="")
                 ctx["runner_vm_qa_vmid"] = vmid

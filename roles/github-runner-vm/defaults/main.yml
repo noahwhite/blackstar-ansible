@@ -86,15 +86,15 @@ runner_vm_qa_vmid: 8006
 # which are off the 10G cluster net) - e.g. storage: local-lvm.
 # Both tailscale_authkey_var and tailscale_tags are required.
 runner_vms:
-  # OFF-1956: runners 2 and 3 are the dev pool, 6 and 7 the prod pool, and
-  # 1, 4, 5 and 8 the shared-services pool.
+  # OFF-1956: runners 2, 3, 4 and 8 are the dev pool, 6 and 7 the prod pool, and
+  # 1 and 5 the shared-services pool.
   - {vmid: 8001, name: officina-runner-1, node: pve05.home.arpa, cores: 4, memory: 8192, disk: 80,
      tailscale_authkey_var: officina_ci_shared_tailscale_authkey, tailscale_tags: "tag:officina-ci-shared"}
   # Second Ceph-backed runner on pve05 (20t / 62 GB). Ceph, not local-zfs: the
   # ed800g9 local-zfs pool is the node's SATA boot SSD, and a runner's write
   # volume would wear it; the OSDs are on NVMe.
   - {vmid: 8009, name: officina-runner-8, node: pve05.home.arpa, cores: 4, memory: 8192, disk: 80,
-     tailscale_authkey_var: officina_ci_shared_tailscale_authkey, tailscale_tags: "tag:officina-ci-shared"}
+     tailscale_authkey_var: officina_ci_dev_tailscale_authkey, tailscale_tags: "tag:officina-ci-dev"}
   - {vmid: 8002, name: officina-runner-2, node: pve06.home.arpa, cores: 4, memory: 8192, disk: 80,
      tailscale_authkey_var: officina_ci_dev_tailscale_authkey, tailscale_tags: "tag:officina-ci-dev"}
   - {vmid: 8003, name: officina-runner-3, node: pve07.home.arpa, cores: 4, memory: 8192, disk: 80,
@@ -103,7 +103,7 @@ runner_vms:
   # the template owner, then migrate). pve01 (Ryzen 7, 16t) + pve04 (Ryzen 5
   # 5650GE, 12t) are the strongest m75q.
   - {vmid: 8004, name: officina-runner-4, node: pve01.home.arpa, cores: 4, memory: 8192, disk: 80, storage: local-zfs,
-     tailscale_authkey_var: officina_ci_shared_tailscale_authkey, tailscale_tags: "tag:officina-ci-shared"}
+     tailscale_authkey_var: officina_ci_dev_tailscale_authkey, tailscale_tags: "tag:officina-ci-dev"}
   - {vmid: 8005, name: officina-runner-5, node: pve04.home.arpa, cores: 4, memory: 8192, disk: 80, storage: local-zfs,
      tailscale_authkey_var: officina_ci_shared_tailscale_authkey, tailscale_tags: "tag:officina-ci-shared"}
   # pve02 (8t) + pve03 (12t) complete the m75q set. 4 vCPU / 8 GB fits both
