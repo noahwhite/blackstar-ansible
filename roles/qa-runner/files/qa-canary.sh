@@ -73,9 +73,11 @@ echo "CONSOLE  me=$me(kind=$kind,role=$role)  operators=$ops  mutation=$mut"
 SA=$(g QA_GRAFANA_SA_TOKEN); GURL=$(g QA_GRAFANA_URL); GURL="${GURL:-https://grafana343c.grafana.net}"
 ll=$(curl -s -o /dev/null -w "%{http_code}" -H @<(bearer "$SA") \
   "$GURL/api/datasources/proxy/uid/grafanacloud-logs/loki/api/v1/labels")
+# sum() keeps the result to one series: without it Loki returns one per log
+# stream and answers 400 above its 500-series query limit.
 END=$(date +%s)000000000; START=$(( $(date +%s) - 3600 ))000000000
 qc=$(curl -s -o "$W/q.json" -w "%{http_code}" -G -H @<(bearer "$SA") \
-  --data-urlencode "query=count_over_time({environment=\"dev\"}[5m])" \
+  --data-urlencode "query=sum(count_over_time({environment=\"dev\"}[5m]))" \
   --data-urlencode "start=$START" --data-urlencode "end=$END" \
   "$GURL/api/datasources/proxy/uid/grafanacloud-logs/loki/api/v1/query_range")
 series=$(jq '.data.result|length' "$W/q.json" 2>/dev/null)

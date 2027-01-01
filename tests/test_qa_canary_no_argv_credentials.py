@@ -250,5 +250,16 @@ class SessionCookieCheck(unittest.TestCase):
         self.assertEqual(self.run_check(hdrs), "ck=no")
 
 
+class LokiProbeQuery(unittest.TestCase):
+    def test_query_returns_one_series(self):
+        queries = re.findall(r'--data-urlencode "query=((?:\\.|[^"\\])*)"', CANARY.read_text())
+        self.assertEqual(len(queries), 1, "expected one Loki query in the canary")
+        self.assertRegex(
+            queries[0],
+            r"^sum\s*\(.*\)$",
+            "an unaggregated query returns one series per log stream and hits Loki's 500-series limit",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
