@@ -100,6 +100,11 @@ runcmd:
     cat > /etc/cron.weekly/docker-cleanup <<'EOF'
     #!/bin/bash
     journalctl --vacuum-time=7d
-    docker image prune -a -f
+    # Not `docker image prune`: it fails pulls that are in progress (moby/moby#53321).
+    # `image rm` does not, and it keeps an image that a container uses.
+    {
+      {% raw %}docker image ls --format '{{if eq .Tag "<none>"}}{{.ID}}{{else}}{{.Repository}}:{{.Tag}}{{end}}'{% endraw +%}
+      docker image ls -q --filter dangling=true
+    } | sort -u | xargs -r -n1 docker image rm || true
     EOF
   - chmod +x /etc/cron.weekly/docker-cleanup
