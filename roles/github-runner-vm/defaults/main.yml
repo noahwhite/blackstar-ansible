@@ -87,7 +87,7 @@ runner_vm_qa_vmid: 8006
 # Both tailscale_authkey_var and tailscale_tags are required.
 runner_vms:
   # OFF-1956: runners 2, 3, 4 and 8 are the dev pool, 6 and 7 the prod pool, and
-  # 1 and 5 the shared-services pool.
+  # 1, 5 and 9 the shared-services pool.
   - {vmid: 8001, name: officina-runner-1, node: pve05.home.arpa, cores: 4, memory: 8192, disk: 80,
      tailscale_authkey_var: officina_ci_shared_tailscale_authkey, tailscale_tags: "tag:officina-ci-shared"}
   # Second Ceph-backed runner on pve05 (20t / 62 GB). Ceph, not local-zfs: the
@@ -99,6 +99,9 @@ runner_vms:
      tailscale_authkey_var: officina_ci_dev_tailscale_authkey, tailscale_tags: "tag:officina-ci-dev"}
   - {vmid: 8003, name: officina-runner-3, node: pve07.home.arpa, cores: 4, memory: 8192, disk: 80,
      tailscale_authkey_var: officina_ci_dev_tailscale_authkey, tailscale_tags: "tag:officina-ci-dev"}
+  # Third shared-services runner, second Ceph-backed VM on pve07.
+  - {vmid: 8010, name: officina-runner-9, node: pve07.home.arpa, cores: 4, memory: 8192, disk: 80,
+     tailscale_authkey_var: officina_ci_shared_tailscale_authkey, tailscale_tags: "tag:officina-ci-shared"}
   # m75q nodes — no Ceph access, so the disk lives on node-local ZFS (clone on
   # the template owner, then migrate). pve01 (Ryzen 7, 16t) + pve04 (Ryzen 5
   # 5650GE, 12t) are the strongest m75q.
