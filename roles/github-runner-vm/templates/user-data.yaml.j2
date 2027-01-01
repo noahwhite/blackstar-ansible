@@ -100,6 +100,15 @@ runcmd:
     cat > /etc/cron.weekly/docker-cleanup <<'EOF'
     #!/bin/bash
     journalctl --vacuum-time=7d
-    docker image prune -a -f
+    # Not `docker image prune`: it fails pulls that are in progress (moby/moby#53321).
+    # `image rm` does not, but it drops a tag of an image in use if the image
+    # has another, so every image that a container uses is skipped. An untagged
+    # image is removed by repo@digest: by ID it is refused when two repositories
+    # hold it. Only `ls -a` lists it. A ref that moved after listing is left alone.
+    {% raw %}docker image ls -a --no-trunc --digests --format '{{.ID}} {{if ne .Tag "<none>"}}{{.Repository}}:{{.Tag}}{{else if and (ne .Repository "<none>") (ne .Digest "<none>")}}{{.Repository}}@{{.Digest}}{{else}}{{.ID}}{{end}}'{% endraw +%} \
+      | grep -vFf <(docker ps -aq | xargs -r {% raw %}docker inspect -f '{{.Image}}'{% endraw %}) | sort -u \
+      | while read -r id ref; do
+          [ "$({% raw %}docker image inspect -f '{{.Id}}'{% endraw %} "$ref" 2>/dev/null)" = "$id" ] && docker image rm "$ref"
+        done || true
     EOF
   - chmod +x /etc/cron.weekly/docker-cleanup
