@@ -2,6 +2,8 @@
 # qa-runner tasks — idempotent provisioning of the QA verification workstation.
 # Re-runnable: each install is guarded, so a converge on an already-provisioned
 # box reports no changes.
+# The read-only probes whose result decides an install set check_mode: false:
+# --check would skip them, and the install would act on an empty result.
 # =============================================================================
 
 # The QA wrapper library (qa-lib.sh), the qa sudoers file (OFF-1698) and the
@@ -46,6 +48,7 @@
   register: qa_node_check
   changed_when: false
   failed_when: false
+  check_mode: false
 
 - name: Install Node.js {{ qa_node_major }} from NodeSource
   when: >-
@@ -195,6 +198,7 @@
   register: qa_infisical_check
   changed_when: false
   failed_when: false
+  check_mode: false
 
 - name: Install the Infisical CLI from its apt repository
   when: qa_infisical_check.rc != 0
@@ -223,6 +227,7 @@
   register: qa_gh_check
   changed_when: false
   failed_when: false
+  check_mode: false
 
 - name: Install the GitHub CLI from its apt repository
   when: qa_gh_check.rc != 0
@@ -243,6 +248,7 @@
       ansible.builtin.command: dpkg --print-architecture
       register: qa_dpkg_arch
       changed_when: false
+      check_mode: false
 
     - name: Add the GitHub CLI apt repository
       ansible.builtin.apt_repository:
@@ -271,6 +277,7 @@
   register: qa_linear_check
   changed_when: false
   failed_when: false
+  check_mode: false
 
 - name: Install linear-cli {{ qa_linear_version }} (pinned, checksum-verified)
   when: >-
@@ -286,7 +293,9 @@
         prefix: linear-cli.
       register: qa_linear_stage
 
+    # --check skips the tempfile task, so there is no staging path to read.
     - name: Install linear-cli from the staging directory
+      when: not ansible_check_mode
       block:
         - name: Download the linear-cli release tarball
           ansible.builtin.get_url:
