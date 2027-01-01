@@ -933,6 +933,24 @@ class RoleTasks(unittest.TestCase):
         self.assertRegex(lib, r"(?m)^QA_CANARY=/opt/qa/canary\.sh$")
         self.assertIn("Defaults:qa ", sudoers)
 
+    def test_probes_that_gate_an_install_run_in_check_mode(self):
+        """OFF-2347: --check skips a command task, and its empty result then decides the install's `when`."""
+        gates = " ".join(str(t.get("when", "")) for t in self.tasks)
+        probes = [t for t in self.tasks if "ansible.builtin.command" in t and t.get("register")
+                  and re.search(rf"\b{t['register']}\b", gates)]
+        self.assertEqual({t["register"] for t in probes},
+                         {"qa_node_check", "qa_playwright_launch", "qa_infisical_check", "qa_gh_check", "qa_linear_check"})
+        for t in probes:
+            with self.subTest(task=t["name"]):
+                self.assertIs(t.get("check_mode"), False)
+                self.assertIs(t["changed_when"], False)
+
+    def test_linear_cli_staging_is_skipped_in_check_mode(self):
+        """OFF-2347: --check creates no staging directory, so nothing may read its path."""
+        install = self.task("Install linear-cli {{ qa_linear_version }} (pinned, checksum-verified)")
+        _, body = install["block"]
+        self.assertEqual(body["when"], "not ansible_check_mode")
+
     def test_linear_cli_is_staged_in_a_private_directory(self):
         """Never a fixed /tmp path: qa could pre-create it and swap the binary root installs."""
         install = self.task("Install linear-cli {{ qa_linear_version }} (pinned, checksum-verified)")
